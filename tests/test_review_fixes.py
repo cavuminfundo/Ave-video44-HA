@@ -282,7 +282,7 @@ def test_invite_offers_plain_rtp_over_tls():
     from custom_components.ave_video44.core.sip_session import CloudSipMediaSession
 
     s = CloudSipMediaSession(device_id="d", sip_username="sip:u@eu.open-sips.gvs-icloud.com",
-                             sip_password="p", target_sip_uri="sip:t@eu.open-sips.gvs-icloud.com", user_id="34004")
+                             sip_password="p", target_sip_uri="sip:t@eu.open-sips.gvs-icloud.com", user_id="10001")
     pkt = s.build_invite_packet(cseq=1, local_ip="10.0.0.2", audio_port=4000, video_port=4002,
                                 srtp_audio_key="x", srtp_video_key="y")
     head, body = pkt.split("\r\n\r\n", 1)
@@ -290,7 +290,7 @@ def test_invite_offers_plain_rtp_over_tls():
     assert "m=video 4002 RTP/AVP 96" in body
     assert "a=crypto" not in body and "SAVP" not in body
     assert "Via: SIP/2.0/TLS" in head and "transport=tls" in head
-    assert "senderId: 34004" in head
+    assert "senderId: 10001" in head
     assert f"Content-Length: {len(body.encode())}" in head
     assert "Via: SIP/2.0/TLS" in s.build_register_packet(cseq=1)
 
@@ -332,19 +332,19 @@ def test_api_remembers_user_id_and_detects_expired_session():
     from custom_components.ave_video44.core.api import AveCloudApi
 
     api = AveCloudApi(session=None)
-    api._remember_user_id({"userId": 34004, "userModel": {"id": 1}})
-    assert api.user_id == "34004"
+    api._remember_user_id({"userId": 10001, "userModel": {"id": 1}})
+    assert api.user_id == "10001"
     api2 = AveCloudApi(session=None)
-    api2._remember_user_id({"userModel": {"id": 34004}})
-    assert api2.user_id == "34004"
+    api2._remember_user_id({"userModel": {"id": 10001}})
+    assert api2.user_id == "10001"
     assert AveCloudApi.is_auth_error({"message": "System need to login !", "statusCode": -4008, "success": False})
     assert not AveCloudApi.is_auth_error({"success": True, "statusCode": 200})
     assert not AveCloudApi.is_auth_error(None)
 
 
 def test_sender_id_uses_account_not_hardcoded(mock_coordinator):
-    mock_coordinator.api.user_id = "34004"
-    assert mock_coordinator._sender_user_id({"deviceId": 1}) == "34004"
+    mock_coordinator.api.user_id = "10001"
+    assert mock_coordinator._sender_user_id({"deviceId": 1}) == "10001"
     mock_coordinator.api.user_id = None
     mock_coordinator.entry.data = {**mock_coordinator.entry.data, "user_id": "777"}
     assert mock_coordinator._sender_user_id({}) == "777"
@@ -404,11 +404,11 @@ async def test_relogin_persists_session_and_user_id(mock_coordinator, mock_hass)
     async def _login(account, password):
         mock_coordinator.api.token = "T"
         mock_coordinator.api.session_id = "S"
-        mock_coordinator.api.user_id = "34004"
+        mock_coordinator.api.user_id = "10001"
         return {}
 
     mock_coordinator.api.login_with_password = AsyncMock(side_effect=_login)
     mock_hass.config_entries.async_update_entry = MagicMock()
     assert await mock_coordinator._async_relogin() is True
     saved = mock_hass.config_entries.async_update_entry.call_args.kwargs["data"]
-    assert saved["token"] == "T" and saved["session_id"] == "S" and saved["user_id"] == "34004"
+    assert saved["token"] == "T" and saved["session_id"] == "S" and saved["user_id"] == "10001"
