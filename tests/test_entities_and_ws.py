@@ -612,7 +612,8 @@ async def test_unlock_skipped_when_sip_not_active(mock_coordinator, caplog):
     """Verify coordinator.async_unlock reports skipped_reason='sip_not_active' when session inactive."""
     fake_session = MagicMock()
     fake_session.is_active = False
-    fake_session.wait_for_sip_connected = AsyncMock(return_value=False)
+    # call reports connected but the session object is already inactive
+    fake_session.wait_for_sip_connected = AsyncMock(return_value=True)
     mock_coordinator.cloud_sip_sessions["9991"] = fake_session
     mock_coordinator.call_state = "idle"
     mock_coordinator.async_wake_camera = AsyncMock()

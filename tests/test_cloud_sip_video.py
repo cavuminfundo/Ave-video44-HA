@@ -401,18 +401,17 @@ def test_cloud_sip_digest_auth_and_packet_construction():
     assert "proxyFlag: 1" in invite_pkt
 
     # Check dual-codec SDP (PCMA primary per v1.3.4)
-    assert "m=audio 18302 RTP/SAVP 8 0 101" in invite_pkt
+    assert "a=crypto" not in invite_pkt and "RTP/SAVP" not in invite_pkt
+    assert "m=audio 18302 RTP/AVP 8 0 101" in invite_pkt
     assert "a=rtpmap:8 PCMA/8000" in invite_pkt
     assert "a=rtpmap:0 PCMU/8000" in invite_pkt
     assert invite_pkt.index("a=rtpmap:8 PCMA/8000") < invite_pkt.index("a=rtpmap:0 PCMU/8000")
     assert "a=rtpmap:101 telephone-event/8000" in invite_pkt
-    assert f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{srtp_audio_key}" in invite_pkt
-    assert f"a=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:{srtp_audio_key}" in invite_pkt
-    assert "m=video 18304 RTP/SAVP 96" in invite_pkt
+    # SRTP keys are no longer offered: the terminal answers 488 to RTP/SAVP.
+    assert srtp_audio_key not in invite_pkt and srtp_video_key not in invite_pkt
+    assert "m=video 18304 RTP/AVP 96" in invite_pkt
     assert "a=rtpmap:96 H264/90000" in invite_pkt
     assert "a=fmtp:96 profile-level-id=42801F" in invite_pkt
-    assert f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{srtp_video_key}" in invite_pkt
-    assert f"a=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:{srtp_video_key}" in invite_pkt
 
 
 def test_cloud_sip_parse_200_ok_sdp_and_local_sdp():

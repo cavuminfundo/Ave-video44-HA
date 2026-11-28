@@ -84,6 +84,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             session=session,
             token=entry.data.get("token"),
             session_id=entry.data.get("session_id"),
+            user_id=entry.data.get("user_id"),
         )
 
         self.sip_session = AveSipSession()
@@ -337,12 +338,11 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
                     try:
                         sip_acct = await self.api.get_sip_account(dev_str)
+                        if not (isinstance(sip_acct, dict) and sip_acct.get("username")) and await self._async_relogin():
+                            sip_acct = await self.api.get_sip_account(dev_str)
                         if isinstance(sip_acct, dict) and sip_acct.get("username") and sip_acct.get("password"):
                             user_id = str(
-                                (dev.get("userId") if dev else None)
-                                or (dev.get("createUser") if dev else None)
-                                or (self.entry.data.get("user_id") if getattr(self, "entry", None) and getattr(self.entry, "data", None) else None)
-                                or "34964"
+                                self._sender_user_id(dev)
                             )
                             ffmpeg_bin = "ffmpeg"
                             try:
@@ -585,10 +585,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 return None
 
             user_id = str(
-                (dev.get("userId") if dev else None)
-                or (dev.get("createUser") if dev else None)
-                or (self.entry.data.get("user_id") if getattr(self, "entry", None) and getattr(self.entry, "data", None) else None)
-                or "34964"
+                self._sender_user_id(dev)
             )
             ffmpeg_bin = "ffmpeg"
             try:
@@ -810,6 +807,46 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         _LOGGER.debug("Error querying monitoring list for %s: %s", dev_id, err)
         return discovered
 
+    def _sender_user_id(self, dev: Optional[Dict[str, Any]]) -> str:
+        """Numeric id of the signed-in AVE account, sent as SIP ``senderId``."""
+        entry_data = getattr(getattr(self, "entry", None), "data", None) or {}
+        return str(
+            getattr(self.api, "user_id", None)
+            or entry_data.get("user_id")
+            or (dev.get("userId") if dev else None)
+            or (dev.get("createUser") if dev else None)
+            or ""
+        )
+
+    async def _async_relogin(self) -> bool:
+        """Sign in again with the stored password and persist the new session.
+
+        The AVE account allows one signed-in client at a time, so the session is
+        lost whenever the phone app signs in. Signing in here logs the app out.
+        """
+        entry = getattr(self, "config_entry", None) or getattr(self, "entry", None)
+        data = getattr(entry, "data", None) or {}
+        account, password = data.get(CONF_ACCOUNT), data.get(CONF_PASSWORD)
+        if not (self.api and account and password):
+            return False
+        try:
+            await self.api.login_with_password(account, password)
+        except Exception as err:
+            _LOGGER.warning("AVE re-login failed: %s", err)
+            return False
+        _LOGGER.info("AVE session expired; signed in again")
+        if hasattr(self.hass, "config_entries") and hasattr(self.hass.config_entries, "async_update_entry"):
+            new_data = dict(data)
+            new_data["token"] = self.api.token
+            new_data["session_id"] = self.api.session_id
+            if getattr(self.api, "user_id", None):
+                new_data["user_id"] = self.api.user_id
+            try:
+                self.hass.config_entries.async_update_entry(entry, data=new_data)
+            except Exception as err:
+                _LOGGER.debug("Could not persist refreshed session: %s", err)
+        return True
+
     @staticmethod
     def _classify_unlock_response(resp: Any) -> str:
         """Classify a cloud unlock response as 'ok', 'rejected' or 'unknown'.
@@ -896,6 +933,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     _LOGGER.warning("unlock aborted: wake exceeded %.0fs on device %s", UNLOCK_MAX_DELAY_S, dev_str)
                     return self._unlock_result(False, False, "wake_timeout")
 
+                # On 2-wire terminals the cloud accepts the unlock command at any time,
+                # but the gate only acts on it while a call to the terminal is up.
                 sess = self.cloud_sip_sessions.get(dev_str)
                 wait_fn = getattr(sess, "wait_for_sip_connected", None) if sess else None
                 if callable(wait_fn):
@@ -906,8 +945,9 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     except Exception:
                         connected = False
                     if not connected:
-                        _LOGGER.warning("SIP connection wait timed out for unlock on device %s", dev_str)
-                    await asyncio.sleep(0.35 if connected else 0.5)
+                        _LOGGER.warning("unlock aborted: call to terminal %s did not connect", dev_str)
+                        return self._unlock_result(False, False, "call_not_connected")
+                    await asyncio.sleep(0.35)
                 else:
                     await asyncio.sleep(1.0)
 
@@ -946,6 +986,10 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     break
                 try:
                     resp: Any = await call()
+                    if AveCloudApi.is_auth_error(resp) and remaining() > 0 and await self._async_relogin():
+                        # Refused before reaching the gate, so one retry is safe.
+                        self._log_unlock_call(dev_str, lock_str, was_idle, func_name, resp)
+                        resp = await call()
                 except Exception as err:  # includes timeouts: outcome unknown
                     resp = err
                 self._log_unlock_call(dev_str, lock_str, was_idle, func_name, resp)
