@@ -86,7 +86,7 @@ def get_active_sip_session(coordinator: AveVideo44Coordinator, device_id: Any) -
     vol.Required("device_id"): vol.Any(int, str),
     vol.Required("action"): vol.In(["answer", "hangup", "call", "unlock", "monitor"]),
     vol.Optional("room_code"): str,
-    vol.Optional("lock_id", default="1"): vol.Any(int, str),
+    vol.Optional("lock_id", default="1"): vol.All(vol.Coerce(str), vol.In(["1", "2"])),
 })
 @websocket_api.async_response
 async def ws_call_control(
@@ -111,7 +111,12 @@ async def ws_call_control(
     elif action == "call":
         await coordinator.async_call_intercom(device_id, room_code=msg.get("room_code"))
     elif action == "unlock":
-        await coordinator.async_unlock(device_id, lock_id=str(msg.get("lock_id", "1")))
+        outcome = await coordinator.async_unlock(device_id, lock_id=str(msg.get("lock_id", "1")))
+        if isinstance(outcome, dict) and not outcome.get("success", False):
+            connection.send_error(
+                msg["id"], "unlock_failed", str(outcome.get("skipped_reason") or "cloud_rejected")
+            )
+            return
     elif action == "monitor":
         rtsp_url = await coordinator.async_wake_camera(device_id)
         connection.send_result(

@@ -3,8 +3,10 @@
 import asyncio
 from datetime import datetime, timezone
 import inspect
+import ipaddress
 import json
 import logging
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import urllib.parse
@@ -23,12 +25,38 @@ from .const import (
     DEFAULT_PREFERRED_VIDEO_STREAM,
     DEFAULT_UNLOCK_PULSE_DURATION,
     DOMAIN,
+    UNLOCK_MAX_DELAY_S,
+    UNLOCK_SIP_WAIT_S,
 )
 from .core.api import AveCloudApi
 from .core.mqtt import AveMqttListener
 from .core.sip_session import AveSipSession, CloudSipMediaSession
 
 _LOGGER = logging.getLogger(__name__)
+
+# Only these characters may appear in a cloud-supplied RTSP stream path. The path is
+# later handed to ffmpeg (whose input string is shlex-split by haffmpeg), so spaces,
+# quotes and shell/ffmpeg metacharacters must never get through.
+_STREAM_PATH_RE = re.compile(r"/stream[A-Za-z0-9/_.%?=&\-]{0,256}")
+
+
+def _safe_stream_path(server_url: Any) -> Optional[str]:
+    """Return the '/stream...' path from a cloud serverUrl, or None if unsafe/absent."""
+    if not isinstance(server_url, str) or "/stream" not in server_url:
+        return None
+    candidate = server_url[server_url.index("/stream"):]
+    if not _STREAM_PATH_RE.fullmatch(candidate) or ".." in candidate:
+        return None
+    return candidate
+
+
+# Final gate before a URL is handed to ffmpeg: a single rtsp(s) URL with no
+# whitespace, quotes, backslashes or control characters (which shlex would split on).
+_SAFE_MEDIA_URL_RE = re.compile(r"rtsps?://[^\s\"'\\\x00-\x1f\x7f]{1,1024}")
+
+
+def _is_safe_media_url(url: Any) -> bool:
+    return isinstance(url, str) and bool(_SAFE_MEDIA_URL_RE.fullmatch(url))
 
 
 class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
@@ -56,6 +84,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             session=session,
             token=entry.data.get("token"),
             session_id=entry.data.get("session_id"),
+            user_id=entry.data.get("user_id"),
         )
 
         self.sip_session = AveSipSession()
@@ -309,12 +338,11 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
                     try:
                         sip_acct = await self.api.get_sip_account(dev_str)
+                        if not (isinstance(sip_acct, dict) and sip_acct.get("username")) and await self._async_relogin():
+                            sip_acct = await self.api.get_sip_account(dev_str)
                         if isinstance(sip_acct, dict) and sip_acct.get("username") and sip_acct.get("password"):
                             user_id = str(
-                                (dev.get("userId") if dev else None)
-                                or (dev.get("createUser") if dev else None)
-                                or (self.entry.data.get("user_id") if getattr(self, "entry", None) and getattr(self.entry, "data", None) else None)
-                                or "34964"
+                                self._sender_user_id(dev)
                             )
                             ffmpeg_bin = "ffmpeg"
                             try:
@@ -557,10 +585,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 return None
 
             user_id = str(
-                (dev.get("userId") if dev else None)
-                or (dev.get("createUser") if dev else None)
-                or (self.entry.data.get("user_id") if getattr(self, "entry", None) and getattr(self.entry, "data", None) else None)
-                or "34964"
+                self._sender_user_id(dev)
             )
             ffmpeg_bin = "ffmpeg"
             try:
@@ -782,154 +807,227 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         _LOGGER.debug("Error querying monitoring list for %s: %s", dev_id, err)
         return discovered
 
+    def _sender_user_id(self, dev: Optional[Dict[str, Any]]) -> str:
+        """Numeric id of the signed-in AVE account, sent as SIP ``senderId``."""
+        entry_data = getattr(getattr(self, "entry", None), "data", None) or {}
+        return str(
+            getattr(self.api, "user_id", None)
+            or entry_data.get("user_id")
+            or (dev.get("userId") if dev else None)
+            or (dev.get("createUser") if dev else None)
+            or ""
+        )
+
+    async def _async_relogin(self) -> bool:
+        """Sign in again with the stored password and persist the new session.
+
+        The AVE account allows one signed-in client at a time, so the session is
+        lost whenever the phone app signs in. Signing in here logs the app out.
+        """
+        entry = getattr(self, "config_entry", None) or getattr(self, "entry", None)
+        data = getattr(entry, "data", None) or {}
+        account, password = data.get(CONF_ACCOUNT), data.get(CONF_PASSWORD)
+        if not (self.api and account and password):
+            return False
+        try:
+            await self.api.login_with_password(account, password)
+        except Exception as err:
+            _LOGGER.warning("AVE re-login failed: %s", err)
+            return False
+        _LOGGER.info("AVE session expired; signed in again")
+        if hasattr(self.hass, "config_entries") and hasattr(self.hass.config_entries, "async_update_entry"):
+            new_data = dict(data)
+            new_data["token"] = self.api.token
+            new_data["session_id"] = self.api.session_id
+            if getattr(self.api, "user_id", None):
+                new_data["user_id"] = self.api.user_id
+            try:
+                self.hass.config_entries.async_update_entry(entry, data=new_data)
+            except Exception as err:
+                _LOGGER.debug("Could not persist refreshed session: %s", err)
+        return True
+
+    @staticmethod
+    def _classify_unlock_response(resp: Any) -> str:
+        """Classify a cloud unlock response as 'ok', 'rejected' or 'unknown'.
+
+        'ok' requires a positive acknowledgement and no explicit ``success: false``.
+        'rejected' is an explicit, well-formed refusal (safe to try another endpoint).
+        'unknown' covers exceptions, timeouts and malformed replies: the command may
+        or may not have reached the gate, so nothing else is sent.
+        """
+        if resp is True:
+            return "ok"
+        if isinstance(resp, BaseException) or not isinstance(resp, dict):
+            return "unknown"
+        success = resp.get("success")
+        if success is False:
+            return "rejected"
+        if success is True:
+            return "ok"
+        code = resp.get("code", resp.get("statusCode"))
+        if code is None:
+            return "unknown"
+        if str(code) in ("0", "200"):
+            return "ok"
+        return "rejected"
+
+    def _log_unlock_call(
+        self, dev_str: str, lock_id: Any, was_idle: bool, func_name: str, resp: Any
+    ) -> None:
+        if isinstance(resp, dict):
+            code = resp.get("code") if "code" in resp else resp.get("statusCode")
+            success = resp.get("success")
+            clean_msg = str(resp.get("message") or resp.get("msg") or "")[:120]
+        elif isinstance(resp, BaseException):
+            code = type(resp).__name__
+            success = False
+            clean_msg = str(resp)[:120]
+        elif resp is True:
+            code, success, clean_msg = 0, True, "ok"
+        else:
+            code, success, clean_msg = "none", False, ""
+        _LOGGER.info(
+            "unlock device=%s lock=%s cold=%s func=%s code=%s success=%s msg=%s",
+            dev_str, lock_id, was_idle, func_name, code, success, clean_msg,
+        )
+
     async def async_unlock(self, device_id: int | str, lock_id: int | str = "1") -> Dict[str, Any]:
-        """Unlock specified lock on device (with automatic wake on 2-wire bus if idle)."""
+        """Unlock specified lock on device (with automatic wake on 2-wire bus if idle).
+
+        Safety rules:
+        * The command is abandoned if it cannot be sent within UNLOCK_MAX_DELAY_S of
+          the request, so a slow wake never opens the gate after the user has left.
+        * At most one command reaches the gate per request: the fallback endpoint is
+          used only when the first one gave an explicit, well-formed rejection.
+        """
         dev_str = str(device_id)
+        lock_str = str(lock_id)
+        if lock_str not in ("1", "2"):
+            return self._unlock_result(False, False, "invalid_lock_id")
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + UNLOCK_MAX_DELAY_S
+
+        def remaining() -> float:
+            return deadline - loop.time()
+
         was_idle = (
             (self.call_state == "idle")
             or (dev_str not in self.cloud_sip_sessions)
             or (not self.cloud_sip_sessions[dev_str].is_active)
         )
 
-        if was_idle:
-            _LOGGER.info("Waking camera for cold unlock on device %s (lock %s)", device_id, lock_id)
-            await self.async_wake_camera(device_id, monitoring_device_number="1")
-            sess = self.cloud_sip_sessions.get(dev_str)
-            if sess and hasattr(sess, "wait_for_sip_connected"):
-                wait_fn = getattr(sess, "wait_for_sip_connected")
-                connected = False
+        if not self.api:
+            return self._unlock_result(False, False, "no_api")
+
+        try:
+            if was_idle:
+                _LOGGER.info("Waking camera for cold unlock on device %s (lock %s)", device_id, lock_str)
+                try:
+                    await asyncio.wait_for(
+                        self.async_wake_camera(device_id, monitoring_device_number="1"),
+                        timeout=max(0.1, remaining()),
+                    )
+                except asyncio.TimeoutError:
+                    _LOGGER.warning("unlock aborted: wake exceeded %.0fs on device %s", UNLOCK_MAX_DELAY_S, dev_str)
+                    return self._unlock_result(False, False, "wake_timeout")
+
+                # On 2-wire terminals the cloud accepts the unlock command at any time,
+                # but the gate only acts on it while a call to the terminal is up.
+                sess = self.cloud_sip_sessions.get(dev_str)
+                wait_fn = getattr(sess, "wait_for_sip_connected", None) if sess else None
                 if callable(wait_fn):
+                    connected = False
                     try:
-                        res = wait_fn(timeout=8.0)
-                        if inspect.isawaitable(res):
-                            connected = await res
-                        else:
-                            connected = bool(res)
+                        res = wait_fn(timeout=max(0.1, min(UNLOCK_SIP_WAIT_S, remaining() - 0.5)))
+                        connected = bool(await res) if inspect.isawaitable(res) else bool(res)
                     except Exception:
                         connected = False
-                if connected:
-                    _LOGGER.debug("SIP connected for unlock on device %s, waiting 0.35s before command", dev_str)
+                    if not connected:
+                        _LOGGER.warning("unlock aborted: call to terminal %s did not connect", dev_str)
+                        return self._unlock_result(False, False, "call_not_connected")
                     await asyncio.sleep(0.35)
                 else:
-                    _LOGGER.warning("SIP connection wait timed out for unlock on device %s", dev_str)
-                    await asyncio.sleep(0.5)
-            else:
-                await asyncio.sleep(1.0)
+                    await asyncio.sleep(1.0)
 
-        sess = self.cloud_sip_sessions.get(dev_str)
-        can_unlock = (sess is None or sess.is_active or not was_idle)
-        if not can_unlock:
-            _LOGGER.info("unlock skipped: reason=sip_not_active")
-            dev = next((d for d in self.devices if str(d.get("deviceId")) == dev_str), None)
-            if dev:
-                extra = dev.get("extraConfig")
-                dev_num = extra.get("deviceNumber") if isinstance(extra, dict) else dev.get("deviceNumber")
-                outdoor_num = dev.get("outDoorNumber") if "outDoorNumber" in dev else (extra.get("outDoorNumber") if isinstance(extra, dict) else None)
-                _LOGGER.info("unlock device config: deviceNumber=%s outDoorNumber=%s", dev_num, outdoor_num)
-            return {
-                "command_unlock_ok": False,
-                "unlock_ok": False,
-                "skipped_reason": "sip_not_active",
-                "success": False,
-            }
+            sess = self.cloud_sip_sessions.get(dev_str)
+            if not (sess is None or sess.is_active or not was_idle):
+                _LOGGER.info("unlock skipped: reason=sip_not_active")
+                dev = next((d for d in self.devices if str(d.get("deviceId")) == dev_str), None)
+                if dev:
+                    extra = dev.get("extraConfig")
+                    dev_num = extra.get("deviceNumber") if isinstance(extra, dict) else dev.get("deviceNumber")
+                    outdoor_num = dev.get("outDoorNumber") if "outDoorNumber" in dev else (
+                        extra.get("outDoorNumber") if isinstance(extra, dict) else None
+                    )
+                    _LOGGER.info("unlock device config: deviceNumber=%s outDoorNumber=%s", dev_num, outdoor_num)
+                return self._unlock_result(False, False, "sip_not_active")
 
-        if not self.api:
-            return {
-                "command_unlock_ok": False,
-                "unlock_ok": False,
-                "skipped_reason": "no_api",
-                "success": False,
-            }
+            home_id = getattr(self, "home_id", None)
+            attempts: List[Tuple[str, Callable[[], Any]]] = []
+            if hasattr(self.api, "command_unlock"):
+                attempts.append(("command_unlock", lambda: self.api.command_unlock(
+                    device_id=dev_str, lock_id=lock_str,
+                    monitoring_device_number="1", home_id=home_id,
+                )))
+            if hasattr(self.api, "unlock"):
+                attempts.append(("unlock", lambda: self.api.unlock(
+                    device_id=dev_str, lock_id=lock_str,
+                    monitoring_device_number="1", home_id=home_id,
+                )))
 
-        def _is_call_successful(resp: Any) -> bool:
-            if resp is True:
-                return True
-            if not isinstance(resp, dict):
-                return False
-            if resp.get("success") is True:
-                return True
-            code = resp.get("code")
-            status_code = resp.get("statusCode")
-            return (
-                code in (0, "0", 200, "200")
-                or status_code in (0, "0", 200, "200")
-                or str(code) in ("0", "200")
-                or str(status_code) in ("0", "200")
-            )
+            results = {"command_unlock": False, "unlock": False}
+            reason: Optional[str] = "cloud_rejected"
+            for func_name, call in attempts:
+                if remaining() <= 0:
+                    _LOGGER.warning("unlock aborted: deadline passed before %s on device %s", func_name, dev_str)
+                    reason = "wake_timeout"
+                    break
+                try:
+                    resp: Any = await call()
+                    if AveCloudApi.is_auth_error(resp) and remaining() > 0 and await self._async_relogin():
+                        # Refused before reaching the gate, so one retry is safe.
+                        self._log_unlock_call(dev_str, lock_str, was_idle, func_name, resp)
+                        resp = await call()
+                except Exception as err:  # includes timeouts: outcome unknown
+                    resp = err
+                self._log_unlock_call(dev_str, lock_str, was_idle, func_name, resp)
+                verdict = self._classify_unlock_response(resp)
+                if verdict == "ok":
+                    results[func_name] = True
+                    reason = None
+                    break
+                if verdict == "unknown":
+                    # The command may have reached the gate: never send a second one.
+                    reason = "cloud_unreachable"
+                    break
+                # explicit rejection -> try the next endpoint
 
-        def _log_unlock_call(func_name: str, resp: Any) -> None:
-            if isinstance(resp, dict):
-                code = resp.get("code") if "code" in resp else resp.get("statusCode")
-                success = resp.get("success")
-                raw_msg = resp.get("message") or resp.get("msg") or ""
-                clean_msg = str(raw_msg)[:120]
-            elif isinstance(resp, Exception):
-                code = type(resp).__name__
-                success = False
-                clean_msg = str(resp)[:120]
-            elif resp is True:
-                code = 0
-                success = True
-                clean_msg = "ok"
-            else:
-                code = "none"
-                success = False
-                clean_msg = ""
-            _LOGGER.info(
-                "unlock device=%s lock=%s cold=%s func=%s code=%s success=%s msg=%s",
-                dev_str,
-                lock_id,
-                was_idle,
-                func_name,
-                code,
-                success,
-                clean_msg,
-            )
-
-        home_id = getattr(self, "home_id", None)
-        command_unlock_ok = False
-        if hasattr(self.api, "command_unlock"):
-            try:
-                cmd_res = await self.api.command_unlock(
-                    device_id=dev_str,
-                    lock_id=lock_id,
-                    monitoring_device_number="1",
-                    home_id=home_id,
+            success = results["command_unlock"] or results["unlock"]
+            if was_idle and success:
+                pulse_duration = float(
+                    self.entry.options.get(CONF_UNLOCK_PULSE_DURATION, DEFAULT_UNLOCK_PULSE_DURATION)
+                    if hasattr(self, "entry") and hasattr(self.entry, "options")
+                    else DEFAULT_UNLOCK_PULSE_DURATION
                 )
-                command_unlock_ok = _is_call_successful(cmd_res)
-                _log_unlock_call("command_unlock", cmd_res)
-            except Exception as err:
-                _log_unlock_call("command_unlock", err)
+                await asyncio.sleep(max(1.5, pulse_duration))
+            return self._unlock_result(results["command_unlock"], results["unlock"], reason)
+        finally:
+            if was_idle:
+                try:
+                    await self.async_hangup_call(device_id)
+                except Exception as err:
+                    _LOGGER.debug("Hangup after unlock failed on %s: %s", dev_str, err)
 
-        unlock_ok = False
-        if hasattr(self.api, "unlock"):
-            try:
-                unlock_res = await self.api.unlock(
-                    device_id=dev_str,
-                    lock_id=str(lock_id),
-                    monitoring_device_number="1",
-                    home_id=home_id,
-                )
-                unlock_ok = _is_call_successful(unlock_res)
-                _log_unlock_call("unlock", unlock_res)
-            except Exception as err:
-                _log_unlock_call("unlock", err)
-
-        if was_idle:
-            pulse_duration = float(
-                self.entry.options.get(CONF_UNLOCK_PULSE_DURATION, DEFAULT_UNLOCK_PULSE_DURATION)
-                if hasattr(self, "entry") and hasattr(self.entry, "options")
-                else DEFAULT_UNLOCK_PULSE_DURATION
-            )
-            await asyncio.sleep(max(1.5, pulse_duration))
-            await self.async_hangup_call(device_id)
-
-        overall_success = command_unlock_ok or unlock_ok
+    @staticmethod
+    def _unlock_result(command_ok: bool, unlock_ok: bool, reason: Optional[str]) -> Dict[str, Any]:
+        success = bool(command_ok or unlock_ok)
         return {
-            "command_unlock_ok": command_unlock_ok,
-            "unlock_ok": unlock_ok,
-            "skipped_reason": None if overall_success else "cloud_rejected",
-            "success": overall_success,
+            "command_unlock_ok": bool(command_ok),
+            "unlock_ok": bool(unlock_ok),
+            "skipped_reason": None if success else (reason or "cloud_rejected"),
+            "success": success,
         }
 
 
@@ -944,10 +1042,18 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             if str(dev.get("deviceId")) == str(device_id):
                 ip = dev.get("ip")
                 if ip and ip not in ("127.0.0.1", "0.0.0.0", "localhost"):
-                    return f"rtsp://{ip}:554/live/{stream_path}"
+                    try:
+                        addr = ipaddress.ip_address(str(ip))
+                    except ValueError:
+                        _LOGGER.warning("Ignoring invalid device IP for %s", device_id)
+                    else:
+                        if not addr.is_loopback and not addr.is_unspecified:
+                            return f"rtsp://{addr}:554/live/{stream_path}"
 
         if self.active_rtsp_url and str(self.active_device_id) == str(device_id):
-            return self.active_rtsp_url
+            if _is_safe_media_url(self.active_rtsp_url):
+                return self.active_rtsp_url
+            _LOGGER.warning("Refusing unsafe RTSP URL for device %s", device_id)
 
         return None
 
@@ -1077,7 +1183,13 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         """Handle MQTT event on event loop."""
         code = payload.get("code") or event_type
         action = payload.get("action")
-        dev_id = payload.get("deviceId") or self.active_device_id
+        payload_dev = payload.get("deviceId")
+        if payload_dev is not None and self.devices and not any(
+            str(d.get("deviceId")) == str(payload_dev) for d in self.devices
+        ):
+            _LOGGER.debug("Ignoring MQTT event for unknown device %s", payload_dev)
+            return
+        dev_id = payload_dev or self.active_device_id
 
         if code == "monitoring" and action == 1:
             value = payload.get("value")
@@ -1091,8 +1203,10 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             if not server_url:
                 server_url = payload.get("serverUrl")
 
-            if server_url and "/stream" in server_url:
-                stream_path = server_url[server_url.index("/stream"):]
+            stream_path = _safe_stream_path(server_url)
+            if server_url and stream_path is None:
+                _LOGGER.warning("Ignoring monitoring event with malformed serverUrl")
+            if stream_path:
                 if self._last_rtsp_auth:
                     scheme, user_enc, pwd_enc, domain, port = self._last_rtsp_auth
                     auth_part = f"{user_enc}:{pwd_enc}@" if user_enc and pwd_enc else ""
