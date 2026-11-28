@@ -442,6 +442,7 @@ def mock_entry():
 def mock_coordinator(mock_hass, mock_entry):
     coord = AveVideo44Coordinator(mock_hass, mock_entry)
     coord.api = MagicMock()
+    coord.api.command_unlock = AsyncMock(return_value={"success": True, "code": 200})
     coord.api.unlock = AsyncMock(return_value=True)
     coord.api.async_close = AsyncMock()
     coord.sip_session = MagicMock()
@@ -539,9 +540,11 @@ async def test_lock_entity_pedestrian_and_driveway(mock_coordinator):
 
     # Unlock pedestrian
     await lock_ped.async_unlock()
-    mock_coordinator.api.unlock.assert_called_with(
+    mock_coordinator.api.command_unlock.assert_called_once_with(
         device_id="9991", lock_id="1", monitoring_device_number="1", home_id=mock_coordinator.home_id
     )
+    # One command per request: the fallback endpoint must not fire after a success.
+    mock_coordinator.api.unlock.assert_not_called()
     assert lock_ped.is_locked is False
 
     # Relock
@@ -562,9 +565,11 @@ async def test_button_entities(mock_coordinator):
     btn_hang = AveVideo44HangupButton(mock_coordinator, device_id=9991)
 
     await btn_unlock1.async_press()
-    mock_coordinator.api.unlock.assert_called_with(
+    mock_coordinator.api.command_unlock.assert_called_once_with(
         device_id="9991", lock_id="1", monitoring_device_number="1", home_id=mock_coordinator.home_id
     )
+    # One command per request: the fallback endpoint must not fire after a success.
+    mock_coordinator.api.unlock.assert_not_called()
 
     mock_coordinator.async_call_intercom = AsyncMock()
     mock_coordinator.async_answer_call = AsyncMock()

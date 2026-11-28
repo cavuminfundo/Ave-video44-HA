@@ -98,8 +98,6 @@ action:
                   uri: "/lovelace/citofono?ave_call=answer&device_id={{ trigger.event.data.device_id }}"
                 - action: "REJECT_CALL"
                   title: "Rifiuta"
-                - action: "OPEN_GATE"
-                  title: "Apri Cancello"
 
   - choose:
       - conditions:

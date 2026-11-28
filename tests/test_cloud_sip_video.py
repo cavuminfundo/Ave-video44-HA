@@ -930,12 +930,7 @@ async def test_coordinator_unlock_faster_cold_unlock(mock_coordinator):
             monitoring_device_number="1",
             home_id=mock_coordinator.home_id,
         )
-        mock_coordinator.api.unlock.assert_called_once_with(
-            device_id=dev_id,
-            lock_id="1",
-            monitoring_device_number="1",
-            home_id=mock_coordinator.home_id,
-        )
+        mock_coordinator.api.unlock.assert_not_called()
         mock_coordinator.async_hangup_call.assert_called_once_with(dev_id)
 
 

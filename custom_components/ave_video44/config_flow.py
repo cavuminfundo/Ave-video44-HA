@@ -111,7 +111,7 @@ class AveVideo44ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         },
                     )
             except Exception as err:
-                _LOGGER.warning("Authentication failed for %s: %s", account, err)
+                _LOGGER.warning("Authentication failed: %s", err)
                 errors["base"] = "invalid_auth"
             finally:
                 await api.async_close()
@@ -144,7 +144,7 @@ class AveVideo44ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await api.request_otp(self._account)
                 return await self.async_step_otp_verify()
             except Exception as err:
-                _LOGGER.warning("OTP request failed for %s: %s", self._account, err)
+                _LOGGER.warning("OTP request failed: %s", err)
                 errors["base"] = "cannot_connect"
             finally:
                 await api.async_close()
@@ -205,7 +205,7 @@ class AveVideo44ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         },
                     )
             except Exception as err:
-                _LOGGER.warning("OTP verification failed for %s: %s", self._account, err)
+                _LOGGER.warning("OTP verification failed: %s", err)
                 errors["base"] = "invalid_auth"
             finally:
                 await api.async_close()
@@ -232,6 +232,13 @@ class AveVideo44OptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._config_entry = config_entry
+        self._pending_options: Dict[str, Any] = {}
+
+    def async_create_entry(self, *args: Any, **kwargs: Any) -> config_entries.ConfigFlowResult:
+        """Merge options chosen on the init step into the saved options."""
+        if self._pending_options and isinstance(kwargs.get("data"), dict):
+            kwargs["data"] = {**kwargs["data"], **self._pending_options}
+        return super().async_create_entry(*args, **kwargs)
 
     @property
     def config_entry(self) -> config_entries.ConfigEntry:
@@ -253,10 +260,10 @@ class AveVideo44OptionsFlow(config_entries.OptionsFlow):
                 options.update(user_input)
                 return self.async_create_entry(title="", data=options)
             action = user_input["action"]
-            if CONF_ENABLE_AUDIO in user_input and self.config_entry:
-                opts = dict(self.config_entry.options or {})
-                opts[CONF_ENABLE_AUDIO] = user_input[CONF_ENABLE_AUDIO]
-                self.config_entry.options = opts
+            if CONF_ENABLE_AUDIO in user_input:
+                # ConfigEntry.options is read-only in current HA; carry the value
+                # into whichever step finally calls async_create_entry.
+                self._pending_options[CONF_ENABLE_AUDIO] = user_input[CONF_ENABLE_AUDIO]
             if action == "auto_discover":
                 return await self.async_step_auto_discover()
             if action == "add_intercom":
@@ -403,8 +410,11 @@ class AveVideo44OptionsFlow(config_entries.OptionsFlow):
             )
             options[CONF_ENABLE_AUDIO] = user_input.get(
                 CONF_ENABLE_AUDIO,
-                options.get(CONF_ENABLE_AUDIO, DEFAULT_ENABLE_AUDIO),
+                self._pending_options.get(
+                    CONF_ENABLE_AUDIO, options.get(CONF_ENABLE_AUDIO, DEFAULT_ENABLE_AUDIO)
+                ),
             )
+            self._pending_options.pop(CONF_ENABLE_AUDIO, None)
             return self.async_create_entry(title="", data=options)
 
         current_pulse = options.get(
@@ -416,8 +426,8 @@ class AveVideo44OptionsFlow(config_entries.OptionsFlow):
         current_sidebar = options.get(
             CONF_ENABLE_SIDEBAR_PANEL, DEFAULT_ENABLE_SIDEBAR_PANEL
         )
-        current_audio = options.get(
-            CONF_ENABLE_AUDIO, DEFAULT_ENABLE_AUDIO
+        current_audio = self._pending_options.get(
+            CONF_ENABLE_AUDIO, options.get(CONF_ENABLE_AUDIO, DEFAULT_ENABLE_AUDIO)
         )
 
         return self.async_show_form(

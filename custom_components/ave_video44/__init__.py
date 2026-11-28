@@ -1,6 +1,5 @@
 """The AVE Video V44 Home Assistant integration."""
 
-import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -272,102 +271,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-def _sync_storage_files(storage_dir: Path, enable_sidebar: bool) -> None:
-    """Synchronize Lovelace storage files without blocking the event loop."""
-    if not storage_dir.exists():
-        return
-
-    import json
-
-    dashboards_file = storage_dir / "lovelace_dashboards"
-    if dashboards_file.exists():
-        try:
-            dash_content = json.loads(dashboards_file.read_text(encoding="utf-8"))
-            items = dash_content.get("data", {}).get("items", [])
-            updated = False
-            for item in items:
-                if (
-                    item.get("id") == "ave_video44"
-                    or item.get("url_path") == "ave-video44"
-                ):
-                    item["show_in_sidebar"] = bool(enable_sidebar)
-                    item["mode"] = "storage"
-                    updated = True
-                    break
-            if not updated and enable_sidebar:
-                items.append(
-                    {
-                        "id": "ave_video44",
-                        "show_in_sidebar": True,
-                        "icon": "mdi:doorbell-video",
-                        "title": "Videocitofono",
-                        "require_admin": False,
-                        "mode": "storage",
-                        "url_path": "ave-video44",
-                    }
-                )
-            dashboards_file.write_text(
-                json.dumps(dash_content, indent=2), encoding="utf-8"
-            )
-        except Exception as d_err:
-            _LOGGER.debug("Could not update lovelace_dashboards: %s", d_err)
-
-    ave_dash_file = storage_dir / "lovelace.ave_video44"
-    if ave_dash_file.exists():
-        try:
-            ave_content = json.loads(ave_dash_file.read_text(encoding="utf-8"))
-            views = ave_content.get("data", {}).get("config", {}).get("views", [])
-            if views and isinstance(views[0], dict):
-                # Remove "type": "panel" so Lovelace uses standard hui-masonry-view
-                # which natively handles "ll-rebuild" on F5 reload without error card trapping
-                views[0].pop("type", None)
-                ave_dash_file.write_text(
-                    json.dumps(ave_content, indent=2), encoding="utf-8"
-                )
-        except Exception as a_err:
-            _LOGGER.debug(
-                "Could not update lovelace.ave_video44 view to masonry: %s", a_err
-            )
-
-
 async def _async_sync_sidebar_dashboard(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> None:
-    """Sync native Lovelace storage dashboard panel and sidebar visibility."""
+    """Hide the AVE sidebar panel when the option is off.
+
+    Earlier versions also rewrote Home Assistant's live ``.storage/lovelace_dashboards``
+    and ``.storage/lovelace.ave_video44`` files directly. That raced with HA's own
+    storage writes and could corrupt the dashboard list, so it was removed: create the
+    dashboard from Settings -> Dashboards instead. Only the in-memory panel is touched here.
+    """
     try:
         enable_sidebar = entry.options.get(
             CONF_ENABLE_SIDEBAR_PANEL,
             entry.data.get(CONF_ENABLE_SIDEBAR_PANEL, DEFAULT_ENABLE_SIDEBAR_PANEL),
         )
+        if enable_sidebar:
+            return
+        from homeassistant.components import frontend
 
-        if not enable_sidebar:
-            try:
-                from homeassistant.components import frontend
-
-                if hasattr(frontend, "async_remove_panel"):
-                    frontend.async_remove_panel(
-                        hass, "ave-video44", warn_if_unknown=False
-                    )
-            except Exception as fe_err:
-                _LOGGER.debug("Could not remove frontend panel: %s", fe_err)
-
-        config_dir = (
-            Path(hass.config.config_dir)
-            if hasattr(hass, "config") and hasattr(hass.config, "config_dir")
-            else Path("/config")
-        )
-        storage_dir = config_dir / ".storage"
-
-        if hasattr(hass, "async_add_executor_job"):
-            job = hass.async_add_executor_job(
-                _sync_storage_files, storage_dir, bool(enable_sidebar)
-            )
-            if asyncio.iscoroutine(job):
-                await job
-        else:
-            _sync_storage_files(storage_dir, bool(enable_sidebar))
+        if hasattr(frontend, "async_remove_panel"):
+            frontend.async_remove_panel(hass, "ave-video44", warn_if_unknown=False)
     except Exception as err:
-        _LOGGER.debug("Could not sync sidebar dashboard: %s", err)
+        _LOGGER.debug("Could not hide sidebar panel: %s", err)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -454,7 +380,13 @@ def _async_register_services(hass: HomeAssistant) -> None:
         entry_id = call.data.get("entry_id")
         coord = _get_coordinator(entry_id)
         if coord:
-            await coord.async_unlock(device_id=str(device_id), lock_id=str(lock_id))
+            outcome = await coord.async_unlock(device_id=str(device_id), lock_id=str(lock_id))
+            if isinstance(outcome, dict) and not outcome.get("success", False):
+                from homeassistant.exceptions import HomeAssistantError
+
+                raise HomeAssistantError(
+                    f"Apertura non riuscita: {outcome.get('skipped_reason') or 'cloud_rejected'}"
+                )
 
     async def async_service_call_intercom(call: ServiceCall) -> None:
         device_id = call.data.get("device_id")
