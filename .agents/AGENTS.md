@@ -41,7 +41,7 @@ Ad ogni `git commit` e `git push` su `main`, l'agente DEVE:
 ## 🧪 [ALL AGENTS] Mandatory Quality Gates
 Automated verification standards for all changes:
 - **Hard Pre-Commit & Pre-Push Test Gate**: È **TASSATIVAMENTE VIETATO** eseguire `git commit` o `git push` senza prima aver verificato il 100% PASS su test runner in ambiente isolato (`requirements_test.txt`) e linting (`exit code 0`).
-- **Host Test Runner (CI Parity)**: Python tests MUST be run via `uv run --isolated --no-project --with-requirements requirements_test.txt pytest -q --tb=short --maxfail=2` so local runs match `.github/workflows/validate.yml` 1:1.
+- **Host Test Runner (CI Parity)**: Python tests MUST be run via `uv run --isolated --no-project --with-requirements requirements_test.txt pytest -q --tb=short --maxfail=2` so local runs match `.github/workflows/ci.yml` (`standard-ci.yml@v1`) 1:1.
 - **Code Style & Linting**: Run `uv run ruff check custom_components/ tests/` and `uv run ruff format --check custom_components/ tests/`.
 
 ---
