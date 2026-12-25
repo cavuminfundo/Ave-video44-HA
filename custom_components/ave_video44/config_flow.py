@@ -243,6 +243,15 @@ class AveVideo44OptionsFlow(config_entries.OptionsFlow):
         except (AttributeError, TypeError):
             return getattr(self, "_config_entry", None)
 
+    def async_create_entry(self, **kwargs: Any) -> config_entries.ConfigFlowResult:
+        """Save options, including the enable_audio choice from the init step."""
+        override = getattr(self, "_enable_audio_override", None)
+        if override is not None and "data" in kwargs:
+            data = dict(kwargs["data"] or {})
+            data[CONF_ENABLE_AUDIO] = override
+            kwargs["data"] = data
+        return super().async_create_entry(**kwargs)
+
     async def async_step_init(
         self, user_input: Optional[Dict[str, Any]] = None
     ) -> config_entries.ConfigFlowResult:
@@ -254,9 +263,10 @@ class AveVideo44OptionsFlow(config_entries.OptionsFlow):
                 return self.async_create_entry(title="", data=options)
             action = user_input["action"]
             if CONF_ENABLE_AUDIO in user_input and self.config_entry:
-                opts = dict(self.config_entry.options or {})
-                opts[CONF_ENABLE_AUDIO] = user_input[CONF_ENABLE_AUDIO]
-                self.config_entry.options = opts
+                # ConfigEntry.options is read-only in recent Home Assistant
+                # versions: keep the choice and save it with the options that
+                # the next step stores (see async_create_entry below).
+                self._enable_audio_override = user_input[CONF_ENABLE_AUDIO]
             if action == "auto_discover":
                 return await self.async_step_auto_discover()
             if action == "add_intercom":
