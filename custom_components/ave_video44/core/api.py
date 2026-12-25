@@ -28,6 +28,7 @@ class AveCloudApi:
         app_secret: str = DEFAULT_APP_SECRET,
         token: Optional[str] = None,
         session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
     ) -> None:
         self._session = session
         self._own_session = False
@@ -37,6 +38,7 @@ class AveCloudApi:
         self._app_secret = app_secret
         self.token = token
         self.session_id = session_id
+        self.user_id: Optional[str] = str(user_id) if user_id else None
         self.jsessionid: Optional[str] = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
@@ -96,6 +98,26 @@ class AveCloudApi:
         """Backward-compatible header getter."""
         return self._headers()
 
+    def _remember_user_id(self, login_result: Dict[str, Any]) -> None:
+        """Store the account's numeric user id (used as SIP ``senderId``)."""
+        user_model = login_result.get("userModel")
+        uid = login_result.get("userId") or (user_model.get("id") if isinstance(user_model, dict) else None)
+        if uid not in (None, ""):
+            self.user_id = str(uid)
+
+    @staticmethod
+    def is_auth_error(resp: Any) -> bool:
+        """True if a cloud reply says the session expired (``-4008 System need to login``).
+
+        The AVE account allows a single signed-in client, so the session is lost
+        whenever the phone app (or anything else) signs in.
+        """
+        if not isinstance(resp, dict):
+            return False
+        code = resp.get("statusCode", resp.get("code"))
+        msg = str(resp.get("message") or resp.get("msg") or "").lower()
+        return str(code) in ("-4008", "401") or "need to login" in msg
+
     @staticmethod
     def _extract_payload(resp_data: Dict[str, Any], require_success: bool = False) -> Any:
         """Extract envelope payload (result or data) and validate success."""
@@ -143,6 +165,7 @@ class AveCloudApi:
                 res_data = dict(payload) if isinstance(payload, dict) else {}
                 self.session_id = res_data.get("sessionId") or res_data.get("token")
                 self.token = res_data.get("token") or res_data.get("sessionId")
+                self._remember_user_id(res_data)
                 if not self.session_id and not self.token and ("statusCode" in resp_data or "success" in resp_data):
                     raise ValueError(resp_data.get("message") or "Invalid authentication response")
                 res_data["sessionId"] = self.session_id
@@ -183,6 +206,7 @@ class AveCloudApi:
                 res_data = dict(payload) if isinstance(payload, dict) else {}
                 self.session_id = res_data.get("sessionId") or res_data.get("token")
                 self.token = res_data.get("token") or res_data.get("sessionId")
+                self._remember_user_id(res_data)
                 res_data["sessionId"] = self.session_id
                 res_data["token"] = self.token
                 return res_data

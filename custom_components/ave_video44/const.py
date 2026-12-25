@@ -129,3 +129,9 @@ DEFAULT_INTERCOM_BOOK = ""
 DEFAULT_ENABLE_SIDEBAR_PANEL = True
 DEFAULT_ENABLE_AUDIO: Final = True
 
+
+# Unlock safety: the command must reach the cloud within this many seconds of the
+# user's request, otherwise it is abandoned (prevents a gate opening long after a tap).
+UNLOCK_MAX_DELAY_S: Final = 12.0
+# SIP wait used before a cold (idle) unlock, capped by the remaining deadline.
+UNLOCK_SIP_WAIT_S: Final = 8.0

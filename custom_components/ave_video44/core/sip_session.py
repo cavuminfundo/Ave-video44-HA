@@ -12,6 +12,7 @@ import math
 import os
 import re
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -435,6 +436,29 @@ def _decrypt_srtp_packet(
 
 
 
+
+# AVE's OpenSIPS only accepts SIP over TLS on 8061 the way the official app uses
+# it, and only offers AES256-GCM-SHA384 (RSA key exchange), which Python's
+# default context excludes. The certificate itself is valid and is verified.
+CLOUD_SIP_TLS_PORT = 8061
+_CLOUD_SIP_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20:AES256-GCM-SHA384"
+_cloud_sip_ssl_ctx: Optional["ssl.SSLContext"] = None
+
+
+def _build_cloud_sip_ssl_context() -> "ssl.SSLContext":
+    ctx = ssl.create_default_context()
+    ctx.set_ciphers(_CLOUD_SIP_CIPHERS)
+    return ctx
+
+
+async def _async_cloud_sip_ssl_context() -> "ssl.SSLContext":
+    """Return a cached TLS context; built off the event loop (loading CAs blocks)."""
+    global _cloud_sip_ssl_ctx
+    if _cloud_sip_ssl_ctx is None:
+        _cloud_sip_ssl_ctx = await asyncio.to_thread(_build_cloud_sip_ssl_context)
+    return _cloud_sip_ssl_ctx
+
+
 class CloudSipMediaSession:
     """SIP media session for AVE Cloud (TS-SMART 2-wire) H.264 SRTP video decoding."""
 
@@ -762,7 +786,7 @@ class CloudSipMediaSession:
             "remote_ip": "",
             "remote_audio_port": 0,
             "remote_video_port": 0,
-            "audio_proto": "RTP/SAVP",
+            "audio_proto": "RTP/AVP",
             "audio_payload_type": None,
             "crypto_suite": "AES_CM_128_HMAC_SHA1_80",
             "crypto_key": "",
@@ -828,12 +852,13 @@ class CloudSipMediaSession:
             "s=CloudSipSession",
             "c=IN IP4 127.0.0.1",
             "t=0 0",
-            f"m=video {ffmpeg_port} RTP/SAVP 96",
+            f"m=video {ffmpeg_port} {'RTP/SAVP' if crypto_key else 'RTP/AVP'} 96",
             "a=rtpmap:96 H264/90000",
             f"a=fmtp:96 {video_fmtp}" if video_fmtp else "a=fmtp:96 packetization-mode=1",
-            f"a=crypto:1 {crypto_suite} inline:{crypto_key}",
-            "",
         ]
+        if crypto_key:
+            lines.append(f"a=crypto:1 {crypto_suite} inline:{crypto_key}")
+        lines.append("")
         return "\r\n".join(lines)
 
     def _generate_audio_sdp(
@@ -900,12 +925,12 @@ class CloudSipMediaSession:
             self._reg_tag = uuid.uuid4().hex[:8]
         lines = [
             f"REGISTER sip:{self._sip_domain} SIP/2.0",
-            f"Via: SIP/2.0/TCP {self._local_ip}:5060;branch=z9hG4bK-reg-{cseq}",
+            f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-reg-{cseq}",
             f"To: <sip:{self._sip_user}@{self._sip_domain}>",
             f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._reg_tag}",
             f"Call-ID: {self._reg_call_id}",
             f"CSeq: {cseq} REGISTER",
-            f"Contact: <sip:{self._sip_user}@{self._local_ip}:5060;transport=tcp>",
+            f"Contact: <sip:{self._sip_user}@{self._local_ip}:5060;transport=tls>",
             "Expires: 3600",
             "Max-Forwards: 70",
             "User-Agent: AVE-Video44-HA",
@@ -936,32 +961,32 @@ class CloudSipMediaSession:
             "s=Talk\r\n"
             f"c=IN IP4 {local_ip}\r\n"
             "t=0 0\r\n"
-            f"m=audio {audio_port} RTP/SAVP 8 0 101\r\n"
+            f"m=audio {audio_port} RTP/AVP 8 0 101\r\n"
             "a=rtpmap:8 PCMA/8000\r\n"
             "a=rtpmap:0 PCMU/8000\r\n"
             "a=rtpmap:101 telephone-event/8000\r\n"
             "a=fmtp:101 0-15\r\n"
-            f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{srtp_audio_key}\r\n"
-            f"a=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:{srtp_audio_key}\r\n"
             "a=sendrecv\r\n"
-            f"m=video {video_port} RTP/SAVP 96\r\n"
+            f"m=video {video_port} RTP/AVP 96\r\n"
             "a=rtpmap:96 H264/90000\r\n"
             "a=fmtp:96 profile-level-id=42801F\r\n"
-            f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{srtp_video_key}\r\n"
-            f"a=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:{srtp_video_key}\r\n"
             "a=sendrecv\r\n"
         )
+        # srtp_*_key are accepted for API compatibility but no longer offered:
+        # the AVE cloud/terminal rejects every RTP/SAVP offer with 488 and
+        # answers RTP/AVP (verified against a VI2F-PIT7WF, fw 1.4.7).
+        del srtp_audio_key, srtp_video_key
         sdp_bytes = sdp.encode("utf-8")
         from_tag = self._from_tag or uuid.uuid4().hex[:8]
         self._from_tag = from_tag
         lines = [
             f"INVITE {self.target_sip_uri} SIP/2.0",
-            f"Via: SIP/2.0/TCP {local_ip}:5060;branch=z9hG4bK-inv-{cseq}",
+            f"Via: SIP/2.0/TLS {local_ip}:5060;branch=z9hG4bK-inv-{cseq}",
             f"To: <{self.target_sip_uri}>",
             f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={from_tag}",
             f"Call-ID: {cid}",
             f"CSeq: {cseq} INVITE",
-            f"Contact: <sip:{self._sip_user}@{local_ip}:5060;transport=tcp>",
+            f"Contact: <sip:{self._sip_user}@{local_ip}:5060;transport=tls>",
             f"targetDeviceNum: {self.target_device_num}",
             "type: 0",
             "callType: 0",
@@ -1603,7 +1628,13 @@ class CloudSipMediaSession:
             for reg_attempt in range(4):
                 try:
                     self._reader, self._writer = await asyncio.wait_for(
-                        asyncio.open_connection(self._sip_domain, 5060), timeout=8.0
+                        asyncio.open_connection(
+                            self._sip_domain,
+                            CLOUD_SIP_TLS_PORT,
+                            ssl=await _async_cloud_sip_ssl_context(),
+                            server_hostname=self._sip_domain,
+                        ),
+                        timeout=8.0,
                     )
                     # REGISTER
                     reg_pkt = self.build_register_packet(cseq=1)
@@ -1680,7 +1711,7 @@ class CloudSipMediaSession:
             if status_code in (401, 407):
                 ack_pkt = (
                     f"ACK {self.target_sip_uri} SIP/2.0\r\n"
-                    f"Via: SIP/2.0/TCP {self._local_ip}:5060;branch=z9hG4bK-inv-{cseq_inv}\r\n"
+                    f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-inv-{cseq_inv}\r\n"
                     f"To: <{self.target_sip_uri}>\r\n"
                     f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}\r\n"
                     f"Call-ID: {self._call_id}\r\n"
@@ -1744,7 +1775,7 @@ class CloudSipMediaSession:
                 elif status_code in (401, 407):
                     ack_pkt = (
                         f"ACK {self.target_sip_uri} SIP/2.0\r\n"
-                        f"Via: SIP/2.0/TCP {self._local_ip}:5060;branch=z9hG4bK-inv-{cseq_inv}\r\n"
+                        f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-inv-{cseq_inv}\r\n"
                         f"To: <{self.target_sip_uri}>\r\n"
                         f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}\r\n"
                         f"Call-ID: {self._call_id}\r\n"
@@ -1840,7 +1871,7 @@ class CloudSipMediaSession:
 
             ack_200 = [
                 f"ACK {self._contact_uri} SIP/2.0",
-                f"Via: SIP/2.0/TCP {self._local_ip}:5060;branch=z9hG4bK-ack-{cseq_inv}",
+                f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-ack-{cseq_inv}",
                 f"To: {to_header}",
                 f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}",
                 f"Call-ID: {self._call_id}",
@@ -1979,7 +2010,7 @@ class CloudSipMediaSession:
             try:
                 bye_lines = [
                     f"BYE {self._contact_uri} SIP/2.0",
-                    f"Via: SIP/2.0/TCP {self._local_ip}:5060;branch=z9hG4bK-bye-{uuid.uuid4().hex[:6]}",
+                    f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-bye-{uuid.uuid4().hex[:6]}",
                     f"To: <{self.target_sip_uri}>",
                     f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}",
                     f"Call-ID: {self._call_id}",

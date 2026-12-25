@@ -96,24 +96,28 @@ class AveVideo44Card extends HTMLElement {
       }
     }
 
+    // Only auto-pick locks that belong to this integration. Matching by entity_id
+    // substrings alone could select another brand's lock (e.g. "lock.cancello").
+    // If the entity registry is unavailable, nothing is auto-picked and unlock goes
+    // through this integration's own websocket command instead.
+    const registry = hass.entities || null;
+    const aveLocks = registry
+      ? keys.filter((k) => k.indexOf("lock.") === 0 && registry[k] && registry[k].platform === "ave_video44")
+      : [];
+    const pickLock = (translationKey, words) => {
+      const byKey = aveLocks.find((k) => registry[k].translation_key === translationKey);
+      if (byKey) return byKey;
+      return aveLocks.find((k) => words.some((w) => k.indexOf(w) !== -1)) || "";
+    };
+
     if (!this._config.lock_pedestrian) {
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        if (k.indexOf("lock.") === 0 && (k.indexOf("pedonale") !== -1 || k.indexOf("pedestrian") !== -1)) {
-          this._config.lock_pedestrian = k;
-          break;
-        }
-      }
+      const k = pickLock("pedestrian", ["pedonale", "pedestrian"]);
+      if (k) this._config.lock_pedestrian = k;
     }
 
     if (!this._config.lock_driveway) {
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        if (k.indexOf("lock.") === 0 && (k.indexOf("carraio") !== -1 || k.indexOf("cancello") !== -1 || k.indexOf("driveway") !== -1)) {
-          this._config.lock_driveway = k;
-          break;
-        }
-      }
+      const k = pickLock("driveway", ["carraio", "cancello", "driveway"]);
+      if (k) this._config.lock_driveway = k;
     }
 
     if (!this._config.call_state_sensor) {
@@ -1079,6 +1083,7 @@ class AveVideo44Card extends HTMLElement {
 
   async _unlock(lockId) {
     if (!this._hass) return;
+    if (this._unlockInFlight) return;
     let targetLock = "";
     if (lockId === "1" && this._config.lock_pedestrian) {
       targetLock = this._config.lock_pedestrian;
@@ -1086,6 +1091,18 @@ class AveVideo44Card extends HTMLElement {
       targetLock = this._config.lock_driveway;
     }
 
+    if (this._config.confirm_unlock !== false) {
+      const label = lockId === "2" ? "il cancello carraio" : "la serratura pedonale";
+      let ok = false;
+      try {
+        ok = window.confirm(`Aprire ${label}?`);
+      } catch (_e) {
+        ok = false;
+      }
+      if (!ok) return;
+    }
+
+    this._unlockInFlight = true;
     try {
       if (targetLock && this._hass.states && this._hass.states[targetLock]) {
         await this._hass.callService("lock", "unlock", { entity_id: targetLock });
@@ -1100,6 +1117,8 @@ class AveVideo44Card extends HTMLElement {
     } catch (err) {
       const errMsg = (err && err.message) ? err.message : String(err);
       this._showError(`Apertura non riuscita: ${errMsg}`);
+    } finally {
+      this._unlockInFlight = false;
     }
   }
 

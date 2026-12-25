@@ -322,7 +322,8 @@ def test_build_invite_packet_pcma_first_and_sdp_suite_retention():
         srtp_audio_key="aXVsaWFuMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
         srtp_video_key="dmlkZW8xMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
     )
-    assert "m=audio 10000 RTP/SAVP 8 0 101" in invite
+    assert "a=crypto" not in invite and "RTP/SAVP" not in invite
+    assert "m=audio 10000 RTP/AVP 8 0 101" in invite
     assert invite.index("a=rtpmap:8 PCMA/8000") < invite.index("a=rtpmap:0 PCMU/8000")
 
     # Verify parse_200_ok_sdp keeps first suite and does not overwrite with subsequent _32
