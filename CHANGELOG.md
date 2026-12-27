@@ -55,6 +55,16 @@ Correzioni di sicurezza da una revisione esterna del codice. Per la maggior part
 - **Blueprint**: rimosso il pulsante di notifica "Apri Cancello", che non aveva alcun gestore.
 - **Privacy**: la diagnostica oscura ID utente, utenti SIP, nomi, indirizzi IP e MAC e la rubrica; i login falliti non registrano più l'email dell'account.
 
+## v1.3.13 — 2026-12-27
+
+### 🇬🇧 English
+- **Background audio isolation & anti-race lifecycle (`frontend/ave-video44-card.js`, `coordinator.py`, `camera.py`)**: Stopped background mobile tabs from subscribing to audio RX or opening MJPEG streams, ensured `_session_watchdog` resets `call_state` to `"idle"` after session teardown, and guarded `async_wake_camera` with per-device hangup generations so manual hangup cannot be reopened by a late wake.
+- **Card re-hydration, mid-dial state guard & single-open MJPEG (`frontend/ave-video44-card.js`, `core/sip_session.py`)**: Fixed `setConfig()`/`_renderBase()` leaving `<img id="cameraStreamImg">` unbound or without `src` during active monitoring, guarded `"loading"`/`"talking"` transitions with `_pendingAction`, refined token prefix comparison in `_startFramePolling()`, avoided duplicate MJPEG aborts in `_monitor()`, enabled audio RX when toggling mute in `"monitoring"`, and added SRTP/plain-RTP audio RX drop diagnostics.
+
+### 🇮🇹 Italiano
+- **Isolamento audio in background e ciclo di vita anti-race (`frontend/ave-video44-card.js`, `coordinator.py`, `camera.py`)**: Impedito ai tab/app mobile in background di sottoscrivere l'audio RX o aprire lo stream MJPEG, garantito il reset di `call_state` a `"idle"` da parte di `_session_watchdog` a fine sessione e protetto `async_wake_camera` con generazioni di hangup per dispositivo così che il riaggancio manuale non venga riaperto da un risveglio tardivo.
+- **Re-idratazione card, guardia stato in avvio chiamata e MJPEG single-open (`frontend/ave-video44-card.js`, `core/sip_session.py`)**: Risolto il problema di `setConfig()`/`_renderBase()` che lasciava `<img id="cameraStreamImg">` non legato o senza `src` durante il monitoraggio attivo, protette le transizioni `"loading"`/`"talking"` con `_pendingAction`, raffinato il confronto di prefisso token in `_startFramePolling()`, evitati doppi abort MJPEG in `_monitor()`, abilitato l'audio RX attivando il microfono in `"monitoring"` e aggiunti i contatori diagnostici sui drop audio RX SRTP/plain-RTP.
+
 ## v1.3.12 — 2026-11-11
 
 ### 🇬🇧 English

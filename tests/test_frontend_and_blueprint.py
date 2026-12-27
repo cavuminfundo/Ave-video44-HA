@@ -538,21 +538,22 @@ def test_card_cleanup_disconnects_audio_nodes_and_clears_callbacks():
     )
 
 
-def test_card_version_bumped_1_3_12():
-    """Verify CARD_VERSION constant is bumped to 1.3.12 and cache headers are disabled."""
+def test_card_version_bumped_1_3_13():
+    """Verify CARD_VERSION constant is bumped to 1.3.13 and cache headers are disabled."""
     content = CARD_PATH.read_text(encoding="utf-8")
-    assert 'const CARD_VERSION = "1.3.12";' in content
+    assert 'const CARD_VERSION = "1.3.13";' in content
     init_content = (REPO_ROOT / "custom_components" / "ave_video44" / "__init__.py").read_text(encoding="utf-8")
-    assert '_CARD_VERSION = "1.3.12"' in init_content
+    assert '_CARD_VERSION = "1.3.13"' in init_content
     assert "?v=" in init_content
     assert "cache_headers=False" in init_content
 
 
-test_card_version_bumped_1_3_11 = test_card_version_bumped_1_3_12
-test_card_version_bumped_1_3_10 = test_card_version_bumped_1_3_12
-test_card_version_bumped_1_3_9 = test_card_version_bumped_1_3_12
-test_card_version_bumped_1_3_8 = test_card_version_bumped_1_3_12
-test_card_version_bumped_1_3_7 = test_card_version_bumped_1_3_12
+test_card_version_bumped_1_3_12 = test_card_version_bumped_1_3_13
+test_card_version_bumped_1_3_11 = test_card_version_bumped_1_3_13
+test_card_version_bumped_1_3_10 = test_card_version_bumped_1_3_13
+test_card_version_bumped_1_3_9 = test_card_version_bumped_1_3_13
+test_card_version_bumped_1_3_8 = test_card_version_bumped_1_3_13
+test_card_version_bumped_1_3_7 = test_card_version_bumped_1_3_13
 test_card_version_bumped_1_3_6 = test_card_version_bumped_1_3_12
 
 
@@ -1093,6 +1094,7 @@ def test_card_render_rebind_pending_action_and_stream_stability():
     assert "??" not in content, "Nullish coalescing '??' forbidden in ave-video44-card.js"
 
     ctor_body = _extract_js_method(content, "constructor")
+    set_config_body = _extract_js_method(content, "setConfig")
     render_body = _extract_js_method(content, "_renderBase")
     hass_body = _extract_js_method(content, "hass")
     start_poll_body = _extract_js_method(content, "_startFramePolling")
@@ -1302,6 +1304,7 @@ function makeHarness() {{
       return Promise.resolve();
     }},
     _renderBase() {{{render_body}}},
+    setConfig(config) {{{set_config_body}}},
     _startFramePolling(forceRestart = false) {{{start_poll_body}}},
     _updateView() {{{update_view_body}}},
     async _monitor() {{{monitor_body}}},
@@ -1348,6 +1351,20 @@ function makeHarness() {{
   assert.strictEqual(h1.elements.cameraStreamImg.style.opacity, "1");
   assert.strictEqual(h1.elements.videoPlaceholder.classList.contains("hidden"), true);
 
+  // 1b. setConfig() during monitoring re-hydrates new cameraStreamImg and resets _lastStateSignature.
+  const h1b = makeHarness();
+  h1b.card._callState = "monitoring";
+  h1b.card._inCall = true;
+  h1b.card._lastStateSignature = "sig";
+  const oldImgB = h1b.elements.cameraStreamImg;
+  h1b.card.setConfig({{ ...h1b.card._config }});
+  assert.notStrictEqual(h1b.elements.cameraStreamImg, oldImgB);
+  assert.strictEqual(h1b.card._lastStateSignature, "");
+  assert.strictEqual(h1b.card._streamImgBound, true);
+  assert.strictEqual(h1b.elements.cameraStreamImg._aveStreamBound, true);
+  assert.strictEqual(typeof h1b.elements.cameraStreamImg.onload, "function");
+  assert.ok(h1b.elements.cameraStreamImg.srcWrites.length >= 1);
+
   // 2. Mid-dial _pendingAction blocks set hass() idle reset during _monitor() and _callIntercom().
   const h2 = makeHarness();
   const monPromise = h2.card._monitor();
@@ -1393,6 +1410,11 @@ function makeHarness() {{
   assert.strictEqual(h4.elements.cameraStreamImg.srcWrites.length, 2);
   assert.ok(h4.elements.cameraStreamImg.src.indexOf("token=tok2") !== -1);
   assert.ok(h4.elements.cameraStreamImg.src.indexOf("&t=") !== -1);
+  // Prefix collision guard: tok2 -> tok20 must trigger stream restart.
+  h4.card._hass.states["camera.unita_interna"].attributes.access_token = "tok20";
+  h4.card._startFramePolling(false);
+  assert.strictEqual(h4.elements.cameraStreamImg.srcWrites.length, 3);
+  assert.ok(h4.elements.cameraStreamImg.src.indexOf("token=tok20") !== -1);
 
   // 4. _toggleMute() in monitoring without _mediaStream subscribes audio RX as well as TX.
   const h5 = makeHarness();

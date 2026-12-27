@@ -1,6 +1,6 @@
 // Design Read: Intercom Card UI for Home Assistant Lovelace & Companion App, technical utility dark theme, dial ENERGY 1 / RHYTHM 1 / MOTION 1
 
-const CARD_VERSION = "1.3.12";
+const CARD_VERSION = "1.3.13";
 
 class AveVideo44Card extends HTMLElement {
   constructor() {
@@ -83,6 +83,11 @@ class AveVideo44Card extends HTMLElement {
     }, config || {});
     try {
       this._renderBase();
+      this._lastStateSignature = "";
+      if (this._hass) {
+        this._autoResolveEntities(this._hass);
+        this._updateView();
+      }
     } catch (err) {
       console.error("AVE Video V44 card render error:", err);
     }
@@ -814,7 +819,9 @@ class AveVideo44Card extends HTMLElement {
 
     const currentSrc = cameraStreamImg.getAttribute("src");
     const stateChanged = Boolean(this._streamCallState && this._streamCallState !== this._callState);
-    const tokenChanged = Boolean(currentSrc && currentSrc.indexOf(baseUrl) !== 0);
+    const tokenChanged = Boolean(
+      currentSrc && currentSrc !== baseUrl && currentSrc.indexOf(baseUrl + "&") !== 0
+    );
 
     if (!currentSrc) {
       this._streamCallState = this._callState;
