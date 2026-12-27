@@ -1,5 +1,8 @@
 """Common fixtures for AVE Video V44 tests."""
 
+import errno
+import ipaddress
+import socket
 import sys
 from types import ModuleType
 from typing import Any
@@ -475,3 +478,94 @@ def mock_coordinator(mock_hass, mock_entry):
         }
     ]
     return coord
+
+
+def _is_loopback_target(address: object) -> bool:
+    """Fail closed: allow only explicit AF_INET/AF_INET6 loopback targets."""
+    if not isinstance(address, tuple) or len(address) < 2:
+        return False
+    host = address[0]
+    if isinstance(host, bytes):
+        try:
+            host = host.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+    if not isinstance(host, str) or not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@pytest.fixture
+def blocked_non_loopback_sends() -> list[tuple[str, Any]]:
+    """Collect blocked non-loopback socket send attempts during a test."""
+    return []
+
+
+@pytest.fixture(autouse=True)
+def _block_non_loopback_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_non_loopback_sends: list[tuple[str, Any]],
+):
+    """Block real AF_INET/AF_INET6 traffic to non-loopback hosts in unit tests."""
+    orig_sendto = socket.socket.sendto
+    orig_connect = socket.socket.connect
+    orig_connect_ex = socket.socket.connect_ex
+    orig_sendmsg = getattr(socket.socket, "sendmsg", None)
+
+    def _guarded_sendto(self: socket.socket, data: Any, *args: Any) -> int:
+        if self.family in (socket.AF_INET, socket.AF_INET6) and len(args) in (1, 2):
+            address = args[-1]
+            if not _is_loopback_target(address):
+                blocked_non_loopback_sends.append(("sendto", address))
+                raise RuntimeError(
+                    f"Blocked real network sendto to non-loopback address {address!r} in unit test"
+                )
+        return orig_sendto(self, data, *args)
+
+    def _guarded_connect(self: socket.socket, address: Any) -> None:
+        if self.family in (socket.AF_INET, socket.AF_INET6) and not _is_loopback_target(address):
+            raise OSError(
+                errno.ENETUNREACH,
+                f"Blocked real network connect to non-loopback address {address!r} in unit test",
+            )
+        return orig_connect(self, address)
+
+    def _guarded_connect_ex(self: socket.socket, address: Any) -> int:
+        if self.family in (socket.AF_INET, socket.AF_INET6) and not _is_loopback_target(address):
+            return errno.ENETUNREACH
+        return orig_connect_ex(self, address)
+
+    monkeypatch.setattr(socket.socket, "sendto", _guarded_sendto)
+    monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _guarded_connect_ex)
+
+    if orig_sendmsg is not None:
+        def _guarded_sendmsg(
+            self: socket.socket,
+            buffers: Any,
+            ancdata: Any = (),
+            flags: int = 0,
+            address: Any = None,
+        ) -> int:
+            if (
+                self.family in (socket.AF_INET, socket.AF_INET6)
+                and address is not None
+                and not _is_loopback_target(address)
+            ):
+                blocked_non_loopback_sends.append(("sendmsg", address))
+                raise RuntimeError(
+                    f"Blocked real network sendmsg to non-loopback address {address!r} in unit test"
+                )
+            return orig_sendmsg(self, buffers, ancdata, flags, address)
+
+        monkeypatch.setattr(socket.socket, "sendmsg", _guarded_sendmsg)
+
+    yield
+    assert not blocked_non_loopback_sends, (
+        f"Unit test attempted real UDP/socket send to non-loopback target(s): {blocked_non_loopback_sends}"
+    )

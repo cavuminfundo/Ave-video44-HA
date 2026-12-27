@@ -1,7 +1,9 @@
 """Tests for Cloud SIP Media Session SRTP/RTP decoding, packetization, and SDP negotiation."""
 
 import asyncio
+import errno
 import os
+import socket
 import ssl
 import struct
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -378,11 +380,11 @@ async def test_sip_invite_offers_srtp_and_falls_back_to_plain_rtp_on_488(monkeyp
     mock_writer.drain = AsyncMock()
     mock_writer.close = MagicMock()
     mock_writer.wait_closed = AsyncMock()
-    mock_writer.get_extra_info = MagicMock(return_value=("47.254.152.100", 8061))
+    mock_writer.get_extra_info = MagicMock(return_value=("127.0.0.1", 8061))
 
     plain_sdp = (
         "v=0\r\n"
-        "c=IN IP4 47.254.152.181\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 58828 RTP/AVP 8 101\r\n"
         "m=video 50468 RTP/AVP 96\r\n"
     )
@@ -405,7 +407,7 @@ async def test_sip_invite_offers_srtp_and_falls_back_to_plain_rtp_on_488(monkeyp
             "SIP/2.0 200 OK",
             {
                 "to": "<sip:target@eu.open-sips.gvs-icloud.com>;tag=srv200",
-                "contact": "<sip:target@47.254.152.100:8061>",
+                "contact": "<sip:target@127.0.0.1:8061>",
                 "content-length": str(len(plain_sdp)),
             },
             plain_sdp,
@@ -497,7 +499,7 @@ async def test_sip_tls_8061_falls_back_to_tcp_5060_and_retries_register_on_timeo
     mock_writer.drain = AsyncMock()
     mock_writer.close = MagicMock()
     mock_writer.wait_closed = AsyncMock()
-    mock_writer.get_extra_info = MagicMock(return_value=("47.254.152.181", 5060))
+    mock_writer.get_extra_info = MagicMock(return_value=("127.0.0.1", 5060))
 
     async def _mock_open(host, port, **kwargs):
         connect_ports.append(port)
@@ -511,7 +513,7 @@ async def test_sip_tls_8061_falls_back_to_tcp_5060_and_retries_register_on_timeo
         ("SIP/2.0 200 OK", {"content-length": "0"}, ""),
         (
             "SIP/2.0 200 OK",
-            {"contact": "<sip:target@47.254.152.181:5060>", "content-length": str(len(plain_sdp_no_c))},
+            {"contact": "<sip:target@127.0.0.1:5060>", "content-length": str(len(plain_sdp_no_c))},
             plain_sdp_no_c,
         ),
     ]
@@ -541,8 +543,8 @@ async def test_sip_tls_8061_falls_back_to_tcp_5060_and_retries_register_on_timeo
         started = await session.async_start()
         assert started is True
         assert session._sip_transport == "TCP"
-        assert session._sip_peer_ip == "47.254.152.181"
-        assert session._remote_ip == "47.254.152.181"
+        assert session._sip_peer_ip == "127.0.0.1"
+        assert session._remote_ip == "127.0.0.1"
         await session.async_stop()
 
     assert connect_ports == [8061, 5060, 5060]
@@ -628,3 +630,44 @@ async def test_async_stop_closes_udp_sockets_when_open_connection_fails(monkeypa
     assert session._audio_relay_locked is False
     assert session._cloud_session_started is False
     on_term.assert_not_called()
+
+
+def test_conftest_blocks_non_loopback_udp_sendto_and_allows_loopback(
+    blocked_non_loopback_sends: list[tuple[str, object]],
+) -> None:
+    """Verify conftest network guard blocks public/wildcard sends & connects while allowing loopback."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(1.0)
+        loopback_port = receiver.getsockname()[1]
+
+        with pytest.raises(RuntimeError, match="non-loopback"):
+            sender.sendto(b"leak", ("51.144.180.20", 25000))
+        assert ("sendto", ("51.144.180.20", 25000)) in blocked_non_loopback_sends
+
+        with pytest.raises(RuntimeError, match="non-loopback"):
+            sender.sendto(b"leak3", 0, ("51.144.180.20", 25000))
+
+        with pytest.raises(RuntimeError, match="non-loopback"):
+            sender.sendto(b"empty", ("", 25000))
+
+        with pytest.raises(RuntimeError, match="non-loopback"):
+            sender.sendto(b"any", ("0.0.0.0", 25000))
+
+        if hasattr(socket.socket, "sendmsg"):
+            with pytest.raises(RuntimeError, match="non-loopback"):
+                sender.sendmsg([b"leakmsg"], [], 0, ("51.144.180.20", 25000))
+            assert ("sendmsg", ("51.144.180.20", 25000)) in blocked_non_loopback_sends
+
+        with pytest.raises(OSError) as exc_info:
+            sender.connect(("51.144.180.20", 5060))
+        assert exc_info.value.errno == errno.ENETUNREACH
+
+        assert sender.connect_ex(("51.144.180.20", 5060)) == errno.ENETUNREACH
+
+        blocked_non_loopback_sends.clear()
+        sender.sendto(b"loopback-ok", ("127.0.0.1", loopback_port))
+        data, _addr = receiver.recvfrom(64)
+        assert data == b"loopback-ok"
+        assert blocked_non_loopback_sends == []

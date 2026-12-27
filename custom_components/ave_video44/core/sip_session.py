@@ -1754,10 +1754,9 @@ class CloudSipMediaSession:
             self._loop_heartbeat_ts = time.monotonic()
 
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.connect((self._sip_domain, 5060))
-                self._local_ip = s.getsockname()[0]
-                s.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect((self._sip_domain, 5060))
+                    self._local_ip = s.getsockname()[0]
             except Exception:
                 self._local_ip = "127.0.0.1"
 

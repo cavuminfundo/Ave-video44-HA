@@ -305,7 +305,7 @@ async def test_cloud_sip_media_session_ffmpeg_audio_spawn_plain_rtp():
     )
     sdp_200 = (
         "v=0\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 25000 RTP/AVP 0\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
         "m=video 25002 RTP/SAVP 96\r\n"
@@ -359,7 +359,7 @@ async def test_cloud_sip_media_session_mjpeg_high_quality_qscale():
     )
     sdp_200 = (
         "v=0\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 25000 RTP/SAVP 0\r\n"
         "m=video 25002 RTP/SAVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
@@ -508,7 +508,7 @@ def test_cloud_sip_media_session_drops_stale_burst_frames_after_event_loop_stall
         # Distinguish each packet's payload
         payload = bytes([seq]) * 160
         srtp_pkt = _encrypt_srtp_packet(hdr + payload, raw_key, ssrc=0x11223344, seq=seq, roc=0)
-        packets.append((srtp_pkt, ("51.144.180.20", 25000)))
+        packets.append((srtp_pkt, ("198.51.100.20", 25000)))
     packets.append(BlockingIOError())
 
     mock_sock = MagicMock()

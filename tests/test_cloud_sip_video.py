@@ -436,7 +436,7 @@ def test_cloud_sip_parse_200_ok_sdp_and_local_sdp():
         "v=0\r\n"
         "o=GVS 1000 1000 IN IP4 10.0.0.5\r\n"
         "s=Talk\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 198.51.100.20\r\n"
         "t=0 0\r\n"
         "m=audio 25000 RTP/SAVP 8\r\n"
         "a=rtpmap:8 PCMA/8000\r\n"
@@ -448,7 +448,7 @@ def test_cloud_sip_parse_200_ok_sdp_and_local_sdp():
     )
 
     parsed = CloudSipMediaSession.parse_200_ok_sdp(sdp_200)
-    assert parsed["remote_ip"] == "51.144.180.20"
+    assert parsed["remote_ip"] == "198.51.100.20"
     assert parsed["remote_audio_port"] == 25000
     assert parsed["remote_video_port"] == 25002
     assert parsed["crypto_suite"] == "AES_CM_128_HMAC_SHA1_80"
@@ -978,7 +978,7 @@ async def test_cloud_sip_ffmpeg_target_fps_and_command():
 
     sdp_200 = (
         "v=0\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 25000 RTP/SAVP 8\r\n"
         "m=video 25002 RTP/SAVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
@@ -1359,7 +1359,7 @@ async def test_cloud_sip_media_session_async_start_cancellation_cleanup(monkeypa
 
     sdp_200 = (
         "v=0\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 25000 RTP/SAVP 8\r\n"
         "m=video 25002 RTP/SAVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
@@ -1421,7 +1421,7 @@ async def test_cloud_sip_media_session_stall_watchdog_warning_and_cleanup(caplog
 
     sdp_200 = (
         "v=0\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 25000 RTP/SAVP 8\r\n"
         "m=video 25002 RTP/SAVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
@@ -1666,7 +1666,7 @@ async def test_cloud_sip_media_session_register_retry_four_attempts(monkeypatch)
     attempt_count = 0
     sdp_200 = (
         "v=0\r\n"
-        "c=IN IP4 51.144.180.20\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
         "m=audio 25000 RTP/SAVP 8\r\n"
         "m=video 25002 RTP/SAVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
