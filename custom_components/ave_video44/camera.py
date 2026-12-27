@@ -337,6 +337,11 @@ class AveVideo44Camera(AveVideo44BaseEntity, Camera):
 
                             renew_success = False
                             while consecutive_failures < MAX_CONSECUTIVE_RENEW_FAILURES and not renew_success:
+                                if (
+                                    hasattr(self.coordinator, "user_hangup")
+                                    and str(self.device_id) in self.coordinator.user_hangup
+                                ):
+                                    break
                                 if hasattr(self.coordinator, "async_wake_camera"):
                                     try:
                                         await self.coordinator.async_wake_camera(self.device_id)
@@ -353,6 +358,11 @@ class AveVideo44Camera(AveVideo44BaseEntity, Camera):
                                     if consecutive_failures >= MAX_CONSECUTIVE_RENEW_FAILURES:
                                         break
                                     await asyncio.sleep(0.5)
+                                    if (
+                                        hasattr(self.coordinator, "user_hangup")
+                                        and str(self.device_id) in self.coordinator.user_hangup
+                                    ):
+                                        break
                                     continue
 
                                 new_frame = await new_session.wait_for_first_frame(timeout=8.0)
@@ -361,6 +371,11 @@ class AveVideo44Camera(AveVideo44BaseEntity, Camera):
                                     if consecutive_failures >= MAX_CONSECUTIVE_RENEW_FAILURES:
                                         break
                                     await asyncio.sleep(0.5)
+                                    if (
+                                        hasattr(self.coordinator, "user_hangup")
+                                        and str(self.device_id) in self.coordinator.user_hangup
+                                    ):
+                                        break
                                     continue
 
                                 renew_success = True

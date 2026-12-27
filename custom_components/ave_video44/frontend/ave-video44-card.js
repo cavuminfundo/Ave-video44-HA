@@ -20,8 +20,10 @@ class AveVideo44Card extends HTMLElement {
     this._audioSubUnsubscribe = null;
     this._lastStateSignature = "";
     this._autoAnswerChecked = false;
+    this._localAudioInitiated = false;
     this._boundKeyDown = this._handleKeyDown.bind(this);
     this._boundVisibilityChange = this._handleVisibilityChange.bind(this);
+    this._boundPageHide = this._handlePageHide.bind(this);
     this._imgRetryTimer = null;
     this._imgRetryCount = 0;
     this._streamImgBound = false;
@@ -184,6 +186,7 @@ class AveVideo44Card extends HTMLElement {
   connectedCallback() {
     window.addEventListener("keydown", this._boundKeyDown);
     document.addEventListener("visibilitychange", this._boundVisibilityChange);
+    window.addEventListener("pagehide", this._boundPageHide);
     this._checkAutoAnswer();
     this._expandMasonryColumn();
     setTimeout(() => this._expandMasonryColumn(), 150);
@@ -210,14 +213,25 @@ class AveVideo44Card extends HTMLElement {
   disconnectedCallback() {
     window.removeEventListener("keydown", this._boundKeyDown);
     document.removeEventListener("visibilitychange", this._boundVisibilityChange);
+    window.removeEventListener("pagehide", this._boundPageHide);
     this._cleanupCall();
+  }
+
+  _handlePageHide() {
+    this._stopFramePolling();
+    this._stopAudioRx();
   }
 
   _handleVisibilityChange() {
     if (document.hidden) {
       this._stopFramePolling();
+      this._stopAudioRx();
     } else if (this._inCall) {
       this._startFramePolling(true);
+      if (this._localAudioInitiated) {
+        this._ensureAudioContext();
+        this._subscribeAudioRx();
+      }
     }
   }
 
@@ -249,7 +263,7 @@ class AveVideo44Card extends HTMLElement {
       }
     } else if (callSensorState === "talking" || callSensorState === "in_call") {
       if (this._callState !== "talking") {
-        if (!this._inCall) {
+        if (!this._inCall && !document.hidden && this._localAudioInitiated) {
           this._ensureAudioContext();
           this._subscribeAudioRx();
         }
@@ -257,7 +271,7 @@ class AveVideo44Card extends HTMLElement {
       }
     } else if (callSensorState === "monitoring") {
       if (this._callState !== "monitoring") {
-        if (!this._inCall) {
+        if (!this._inCall && !document.hidden && this._localAudioInitiated) {
           this._ensureAudioContext();
           this._subscribeAudioRx();
         }
@@ -776,6 +790,7 @@ class AveVideo44Card extends HTMLElement {
   }
 
   _startFramePolling(forceRestart = false) {
+    if (typeof document !== "undefined" && document.hidden) return;
     const isVideoActive = Boolean(this._callState === "monitoring" || this._callState === "talking" || this._callState === "ringing");
     if (!isVideoActive || !this._config || !this._hass) return;
     const cameraEntity = this._config.entity || this._config.camera_entity;
@@ -961,6 +976,7 @@ class AveVideo44Card extends HTMLElement {
 
   async _monitor() {
     this._ensureAudioContext();
+    this._localAudioInitiated = true;
     this._setCallState("loading");
     const shadow = this.shadowRoot;
     const placeholderText = shadow ? shadow.getElementById("placeholderText") : null;
@@ -991,6 +1007,7 @@ class AveVideo44Card extends HTMLElement {
         }
       }
     } catch (err) {
+      this._localAudioInitiated = false;
       const errMsg = (err && err.message) ? err.message : String(err);
       this._showError(`Attivazione telecamera non riuscita: ${errMsg}`);
       this._setCallState("idle");
@@ -999,6 +1016,7 @@ class AveVideo44Card extends HTMLElement {
 
   async _answer() {
     this._ensureAudioContext();
+    this._localAudioInitiated = true;
     this._setCallState("talking");
     if (this._hass) {
       try {
@@ -1049,6 +1067,7 @@ class AveVideo44Card extends HTMLElement {
     const muteLabel = shadow ? shadow.getElementById("muteLabel") : null;
 
     if (this._callState === "monitoring" && !this._mediaStream) {
+      this._localAudioInitiated = true;
       try {
         await this._startAudioTx();
         this._isMuted = false;
@@ -1137,6 +1156,7 @@ class AveVideo44Card extends HTMLElement {
     const target = selectEl ? selectEl.value : "";
     if (!target || !this._hass) return;
 
+    this._localAudioInitiated = true;
     this._setCallState("talking");
     try {
       if (this._config.device_id) {
@@ -1288,7 +1308,24 @@ class AveVideo44Card extends HTMLElement {
     return pcm16;
   }
 
+  _stopAudioRx() {
+    this._audioResuming = false;
+    this._audioSubscribing = false;
+    if (this._audioSubUnsubscribe) {
+      try {
+        this._audioSubUnsubscribe();
+      } catch (_) {}
+      this._audioSubUnsubscribe = null;
+    }
+    if (this._audioCtx && !this._mediaStream) {
+      this._audioCtx.close().catch(() => {});
+      this._audioCtx = null;
+    }
+    this._nextScheduledPlayTime = 0.0;
+  }
+
   async _subscribeAudioRx() {
+    if (typeof document !== "undefined" && document.hidden) return;
     if (!this._hass || !this._hass.connection) return;
     if (this._audioSubUnsubscribe || this._audioSubscribing) return;
     this._ensureAudioContext();
@@ -1406,6 +1443,7 @@ class AveVideo44Card extends HTMLElement {
     this._nextScheduledPlayTime = 0.0;
     this._isMuted = false;
     this._inCall = false;
+    this._localAudioInitiated = false;
     this._callState = "idle";
   }
 

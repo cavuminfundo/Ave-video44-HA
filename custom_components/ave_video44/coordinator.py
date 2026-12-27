@@ -62,6 +62,8 @@ def _is_safe_media_url(url: Any) -> bool:
 class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
     """Coordinates updates and state management for AVE Video V44."""
 
+    _WATCHDOG_IDLE_GRACE_S: float = 5.0
+
     def __init__(self, hass: HomeAssistant, entry: Any) -> None:
         super().__init__(
             hass,
@@ -98,6 +100,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._last_frame_request_ts: Dict[str, float] = {}
         self._watchdog_tasks: Dict[str, asyncio.Task] = {}
         self.user_hangup: Set[str] = set()
+        self._hangup_generation: Dict[str, int] = {}
 
         self.devices: List[Dict[str, Any]] = []
         self.call_state: str = "idle"
@@ -282,6 +285,25 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         raw_dev_str = str(device_id) if device_id is not None else ""
         if raw_dev_str:
             self.user_hangup.discard(raw_dev_str)
+        hangup_gen = self._hangup_generation.get(dev_str, 0)
+        raw_hangup_gen = (
+            self._hangup_generation.get(raw_dev_str, 0)
+            if raw_dev_str and raw_dev_str != dev_str
+            else hangup_gen
+        )
+
+        def _was_hung_up() -> bool:
+            if dev_str in self.user_hangup or self._hangup_generation.get(dev_str, 0) != hangup_gen:
+                return True
+            return bool(
+                raw_dev_str
+                and raw_dev_str != dev_str
+                and (
+                    raw_dev_str in self.user_hangup
+                    or self._hangup_generation.get(raw_dev_str, 0) != raw_hangup_gen
+                )
+            )
+
         wake_ev = asyncio.Event()
         self._wake_events[dev_str] = wake_ev
 
@@ -300,6 +322,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             started_sip = False
             if target_sip_uri and self.api:
                 async with self._wake_lock:
+                    if _was_hung_up():
+                        return None
                     if dev_str in self.cloud_sip_sessions:
                         existing = self.cloud_sip_sessions[dev_str]
                         now = time.monotonic()
@@ -332,6 +356,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         sip_acct = await self.api.get_sip_account(dev_str)
                         if not (isinstance(sip_acct, dict) and sip_acct.get("username")) and await self._async_relogin(failed_token=token_before):
                             sip_acct = await self.api.get_sip_account(dev_str)
+                        if _was_hung_up():
+                            return None
                         if isinstance(sip_acct, dict) and sip_acct.get("username") and sip_acct.get("password"):
                             user_id = str(
                                 self._sender_user_id(dev)
@@ -370,6 +396,14 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                                     session.add_rx_pcm16_callback(cb)
                             self.cloud_sip_sessions[dev_str] = session
                             started_sip = await session.async_start()
+                            if _was_hung_up():
+                                if self.cloud_sip_sessions.get(dev_str) is session:
+                                    self.cloud_sip_sessions.pop(dev_str, None)
+                                try:
+                                    await session.async_stop()
+                                except Exception:
+                                    pass
+                                return None
                             if not started_sip:
                                 self.cloud_sip_sessions.pop(dev_str, None)
                                 if prefer_plain_rtp:
@@ -397,6 +431,9 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     self.call_state = "monitoring"
                 self.async_update_listeners()
                 return target_sip_uri
+
+            if _was_hung_up():
+                return None
 
             if self.api:
                 try:
@@ -521,6 +558,33 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     )
                     await self.async_hangup_call(device_id)
                     break
+
+            # Allow brief renewal grace window before clearing a naturally ended session.
+            if self.cloud_sip_sessions.get(device_id) is session and not session.is_active:
+                deadline = time.monotonic() + self._WATCHDOG_IDLE_GRACE_S
+                while (
+                    self.cloud_sip_sessions.get(device_id) is session
+                    and not session.is_active
+                    and device_id not in self.user_hangup
+                ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(0.5, max(0.01, remaining)))
+
+                if self.cloud_sip_sessions.get(device_id) is session and not session.is_active:
+                    self.cloud_sip_sessions.pop(device_id, None)
+                    self._last_frame_request_ts.pop(device_id, None)
+                    if (
+                        not any(getattr(s, "is_active", False) for s in self.cloud_sip_sessions.values())
+                        and self.call_state != "idle"
+                    ):
+                        self.active_rtsp_url = None
+                        self.call_state = "idle"
+                        self.active_caller_id = ""
+                        self.active_caller_name = ""
+                        self.active_device_id = None
+                        self.async_update_listeners()
         except asyncio.CancelledError:
             pass
         except Exception as err:
@@ -691,8 +755,11 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         _LOGGER.debug("Hanging up call/monitoring on device %s (resolved %s)", device_id, dev_str)
         if dev_str:
             self.user_hangup.add(dev_str)
+            self._hangup_generation[dev_str] = self._hangup_generation.get(dev_str, 0) + 1
         if raw_dev_str:
             self.user_hangup.add(raw_dev_str)
+            if raw_dev_str != dev_str:
+                self._hangup_generation[raw_dev_str] = self._hangup_generation.get(raw_dev_str, 0) + 1
 
         watchdog = self._watchdog_tasks.pop(dev_str, None) if dev_str else None
         if not watchdog and raw_dev_str:

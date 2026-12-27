@@ -611,3 +611,248 @@ async def test_coordinator_caches_and_self_heals_plain_rtp_device(mock_coordinat
         assert dev_id not in mock_coordinator._plain_rtp_devices
 
     assert prefer_flags == [False, True, False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_hangup_during_inflight_wake_stops_new_session_and_stays_idle(mock_coordinator):
+    """Hangup racing an in-flight wake must abort at every checkpoint and stay idle."""
+    dev_id = "9991"
+    mock_coordinator.devices = [
+        {"deviceId": dev_id, "deviceIntercomInfo": {"username": "sip:101@eu.open-sips.gvs-icloud.com"}}
+    ]
+    mock_coordinator.api.control_monitoring = AsyncMock(return_value=1)
+    mock_coordinator.api.get_rtsp_config = AsyncMock(return_value={})
+    mock_coordinator.api.get_sip_account = AsyncMock(
+        return_value={"username": "sip:u@eu.open-sips.gvs-icloud.com", "password": "pw"}
+    )
+
+    # Checkpoint 3: hangup arrives while CloudSipMediaSession.async_start() is in flight
+    start_entered = asyncio.Event()
+    allow_start_finish = asyncio.Event()
+    created_sessions: list[MagicMock] = []
+
+    def _make_session(**_kwargs):
+        sess = MagicMock()
+        sess.is_active = True
+        sess.remote_bye = False
+        sess.last_rtp_ts = 0.0
+        sess.negotiated_plain_rtp = False
+        sess.async_stop = AsyncMock()
+
+        async def _slow_start():
+            start_entered.set()
+            await allow_start_finish.wait()
+            return True
+
+        sess.async_start = AsyncMock(side_effect=_slow_start)
+        created_sessions.append(sess)
+        return sess
+
+    with patch("custom_components.ave_video44.coordinator.CloudSipMediaSession", side_effect=_make_session):
+        wake_task = asyncio.create_task(mock_coordinator.async_wake_camera(dev_id))
+        await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+        await mock_coordinator.async_hangup_call(dev_id)
+        allow_start_finish.set()
+        res = await wake_task
+
+    assert res is None
+    assert len(created_sessions) == 1
+    created_sessions[0].async_stop.assert_awaited()
+    assert dev_id not in mock_coordinator.cloud_sip_sessions
+    assert dev_id not in mock_coordinator._watchdog_tasks
+    assert mock_coordinator.call_state == "idle"
+    assert mock_coordinator.active_device_id is None
+    mock_coordinator.api.control_monitoring.assert_not_called()
+
+    # Checkpoint 2 + generation guard: hangup + discard(user_hangup) during get_sip_account
+    acct_entered = asyncio.Event()
+    allow_acct_finish = asyncio.Event()
+
+    async def _slow_get_sip(_dev):
+        acct_entered.set()
+        await allow_acct_finish.wait()
+        return {"username": "sip:u@eu.open-sips.gvs-icloud.com", "password": "pw"}
+
+    mock_coordinator.api.get_sip_account = AsyncMock(side_effect=_slow_get_sip)
+    mock_coordinator.api.control_monitoring.reset_mock()
+    with patch("custom_components.ave_video44.coordinator.CloudSipMediaSession") as mock_cls:
+        wake_task = asyncio.create_task(mock_coordinator.async_wake_camera(dev_id))
+        await asyncio.wait_for(acct_entered.wait(), timeout=2.0)
+        await mock_coordinator.async_hangup_call(dev_id)
+        # Simulate another wake clearing user_hangup; generation bump must still abort stale wake
+        mock_coordinator.user_hangup.discard(dev_id)
+        allow_acct_finish.set()
+        res = await wake_task
+        mock_cls.assert_not_called()
+
+    assert res is None
+    assert mock_coordinator.call_state == "idle"
+    mock_coordinator.api.control_monitoring.assert_not_called()
+
+    # Checkpoint 1: hangup while waiting for _wake_lock skips get_sip_account and RTSP fallback
+    mock_coordinator.api.get_sip_account = AsyncMock(
+        return_value={"username": "sip:u@eu.open-sips.gvs-icloud.com", "password": "pw"}
+    )
+    async with mock_coordinator._wake_lock:
+        wake_task = asyncio.create_task(mock_coordinator.async_wake_camera(dev_id))
+        await asyncio.sleep(0)
+        await mock_coordinator.async_hangup_call(dev_id)
+    res = await wake_task
+    assert res is None
+    mock_coordinator.api.get_sip_account.assert_not_called()
+    mock_coordinator.api.control_monitoring.assert_not_called()
+    assert mock_coordinator.call_state == "idle"
+
+    # Checkpoint 4: exception during get_sip_account after hangup still skips RTSP fallback
+    err_entered = asyncio.Event()
+    allow_err = asyncio.Event()
+
+    async def _failing_get_sip(_dev):
+        err_entered.set()
+        await allow_err.wait()
+        raise RuntimeError("sip lookup failed")
+
+    mock_coordinator.api.get_sip_account = AsyncMock(side_effect=_failing_get_sip)
+    wake_task = asyncio.create_task(mock_coordinator.async_wake_camera(dev_id))
+    await asyncio.wait_for(err_entered.wait(), timeout=2.0)
+    await mock_coordinator.async_hangup_call(dev_id)
+    allow_err.set()
+    res = await wake_task
+    assert res is None
+    mock_coordinator.api.control_monitoring.assert_not_called()
+    assert mock_coordinator.call_state == "idle"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_resets_call_state_to_idle_after_remote_bye_without_renewal(mock_coordinator):
+    """Watchdog clears ended session and resets call_state unless renewed or another session is active."""
+    dev_id = "9991"
+    mock_coordinator.async_update_listeners = MagicMock()
+
+    # Case 1: natural end without renewal resets coordinator to idle after grace window
+    old_sess = MagicMock()
+    old_sess.is_active = False
+    mock_coordinator.cloud_sip_sessions = {dev_id: old_sess}
+    mock_coordinator._last_frame_request_ts = {dev_id: 123.0}
+    mock_coordinator.call_state = "monitoring"
+    mock_coordinator.active_rtsp_url = "rtsps://stale"
+    mock_coordinator.active_caller_id = "1"
+    mock_coordinator.active_caller_name = "Citofono"
+    mock_coordinator.active_device_id = dev_id
+
+    with patch.object(mock_coordinator, "_WATCHDOG_IDLE_GRACE_S", 0.06):
+        await mock_coordinator._session_watchdog(dev_id, old_sess)
+
+    assert dev_id not in mock_coordinator.cloud_sip_sessions
+    assert dev_id not in mock_coordinator._last_frame_request_ts
+    assert mock_coordinator.call_state == "idle"
+    assert mock_coordinator.active_rtsp_url is None
+    assert mock_coordinator.active_caller_id == ""
+    assert mock_coordinator.active_caller_name == ""
+    assert mock_coordinator.active_device_id is None
+    mock_coordinator.async_update_listeners.assert_called_once()
+
+    # Case 2: renewal swaps in a new active session during grace window -> stays monitoring
+    mock_coordinator.async_update_listeners.reset_mock()
+    old_sess = MagicMock()
+    old_sess.is_active = False
+    new_sess = MagicMock()
+    new_sess.is_active = True
+    mock_coordinator.cloud_sip_sessions = {dev_id: old_sess}
+    mock_coordinator._last_frame_request_ts = {dev_id: 456.0}
+    mock_coordinator.call_state = "monitoring"
+    mock_coordinator.active_device_id = dev_id
+
+    with patch.object(mock_coordinator, "_WATCHDOG_IDLE_GRACE_S", 0.25):
+        wd_task = asyncio.create_task(mock_coordinator._session_watchdog(dev_id, old_sess))
+        await asyncio.sleep(0.03)
+        mock_coordinator.cloud_sip_sessions[dev_id] = new_sess
+        await wd_task
+
+    assert mock_coordinator.cloud_sip_sessions.get(dev_id) is new_sess
+    assert dev_id in mock_coordinator._last_frame_request_ts
+    assert mock_coordinator.call_state == "monitoring"
+    assert mock_coordinator.active_device_id == dev_id
+    mock_coordinator.async_update_listeners.assert_not_called()
+
+    # Case 3: another device still has an active session -> removes ended device, keeps monitoring
+    mock_coordinator.async_update_listeners.reset_mock()
+    ended_sess = MagicMock()
+    ended_sess.is_active = False
+    other_sess = MagicMock()
+    other_sess.is_active = True
+    mock_coordinator.cloud_sip_sessions = {dev_id: ended_sess, "9992": other_sess}
+    mock_coordinator._last_frame_request_ts = {dev_id: 789.0, "9992": 790.0}
+    mock_coordinator.call_state = "monitoring"
+    mock_coordinator.active_device_id = "9992"
+
+    with patch.object(mock_coordinator, "_WATCHDOG_IDLE_GRACE_S", 0.06):
+        await mock_coordinator._session_watchdog(dev_id, ended_sess)
+
+    assert dev_id not in mock_coordinator.cloud_sip_sessions
+    assert dev_id not in mock_coordinator._last_frame_request_ts
+    assert mock_coordinator.cloud_sip_sessions.get("9992") is other_sess
+    assert mock_coordinator.call_state == "monitoring"
+    mock_coordinator.async_update_listeners.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_camera_mjpeg_renewal_loop_aborts_if_user_hangup_set_during_retry(mock_coordinator):
+    """MJPEG renewal retry loop must stop immediately once user_hangup is set."""
+    from custom_components.ave_video44.camera import AveVideo44Camera
+
+    class _FakeStreamResponse:
+        def __init__(self, *args, **kwargs):
+            self.prepare = AsyncMock()
+            self.write = AsyncMock()
+            self.drain = AsyncMock()
+
+    dev_id = "9991"
+    cam = AveVideo44Camera(mock_coordinator, dev_id)
+    mock_coordinator.notify_frame_read = MagicMock()
+    mock_coordinator.async_wait_for_wake = AsyncMock()
+
+    # Branch 1: user_hangup set during sleep after missing/unchanged new_session
+    old_sess = MagicMock()
+    old_sess.is_active = False
+    old_sess.remote_bye = True
+    old_sess.end_reason = "remote_bye"
+    old_sess.frame_seq = 1
+    old_sess.wait_for_first_frame = AsyncMock(return_value=b"\xff\xd8jpeg\xff\xd9")
+
+    mock_coordinator.cloud_sip_sessions = {dev_id: old_sess}
+    mock_coordinator.user_hangup = set()
+    mock_coordinator.async_wake_camera = AsyncMock(return_value=None)
+
+    async def _sleep_sets_hangup(_secs):
+        mock_coordinator.user_hangup.add(dev_id)
+
+    with (
+        patch("aiohttp.web.StreamResponse", _FakeStreamResponse),
+        patch("custom_components.ave_video44.camera.asyncio.sleep", side_effect=_sleep_sets_hangup),
+    ):
+        resp = await cam.handle_async_mjpeg_stream(MagicMock())
+
+    assert isinstance(resp, _FakeStreamResponse)
+    assert mock_coordinator.async_wake_camera.await_count == 1
+
+    # Branch 2: user_hangup set during sleep after new_frame is None
+    new_sess = MagicMock()
+    new_sess.is_active = True
+    new_sess.wait_for_first_frame = AsyncMock(return_value=None)
+
+    async def _wake_installs_frameless(_dev):
+        mock_coordinator.cloud_sip_sessions[dev_id] = new_sess
+
+    mock_coordinator.cloud_sip_sessions = {dev_id: old_sess}
+    mock_coordinator.user_hangup = set()
+    mock_coordinator.async_wake_camera = AsyncMock(side_effect=_wake_installs_frameless)
+
+    with (
+        patch("aiohttp.web.StreamResponse", _FakeStreamResponse),
+        patch("custom_components.ave_video44.camera.asyncio.sleep", side_effect=_sleep_sets_hangup),
+    ):
+        resp = await cam.handle_async_mjpeg_stream(MagicMock())
+
+    assert isinstance(resp, _FakeStreamResponse)
+    assert mock_coordinator.async_wake_camera.await_count == 1

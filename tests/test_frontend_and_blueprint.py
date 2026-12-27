@@ -778,3 +778,304 @@ assert.strictEqual(instByWord._config.lock_driveway, "lock.ave_cancello");
 """
         proc = subprocess.run([node_bin, "-e", js_harness], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"Node lock filter harness failed: {proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Test Suite 10: Background Tab & Passive Client Audio/Video Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_card_background_and_passive_client_audio_video_isolation():
+    """Verify background/hidden and passive clients do not subscribe audio RX or poll frames."""
+    content = CARD_PATH.read_text(encoding="utf-8")
+
+    # Legacy WebView compatibility: forbid optional chaining and nullish coalescing.
+    assert "?." not in content, "Optional chaining '?.' forbidden in ave-video44-card.js"
+    assert "??" not in content, "Nullish coalescing '??' forbidden in ave-video44-card.js"
+
+    ctor_body = _extract_js_method(content, "constructor")
+    connected_body = _extract_js_method(content, "connectedCallback")
+    disconnected_body = _extract_js_method(content, "disconnectedCallback")
+    pagehide_body = _extract_js_method(content, "_handlePageHide")
+    visibility_body = _extract_js_method(content, "_handleVisibilityChange")
+    stop_audio_body = _extract_js_method(content, "_stopAudioRx")
+    start_poll_body = _extract_js_method(content, "_startFramePolling")
+    sub_audio_body = _extract_js_method(content, "_subscribeAudioRx")
+    hass_body = _extract_js_method(content, "hass")
+    monitor_body = _extract_js_method(content, "_monitor")
+    answer_body = _extract_js_method(content, "_answer")
+    call_intercom_body = _extract_js_method(content, "_callIntercom")
+    toggle_mute_body = _extract_js_method(content, "_toggleMute")
+    cleanup_body = _extract_js_method(content, "_cleanupCall")
+
+    # Lifecycle listener wiring and state flag initialization/reset.
+    assert "this._localAudioInitiated = false;" in ctor_body
+    assert "this._boundPageHide = this._handlePageHide.bind(this);" in ctor_body
+    assert 'window.addEventListener("pagehide", this._boundPageHide);' in connected_body
+    assert 'window.removeEventListener("pagehide", this._boundPageHide);' in disconnected_body
+    assert "this._stopFramePolling();" in pagehide_body
+    assert "this._stopAudioRx();" in pagehide_body
+
+    # Visibility handling must pause audio/video without hanging up.
+    assert "this._hangup()" not in visibility_body
+    assert "this._stopFramePolling();" in visibility_body
+    assert "this._stopAudioRx();" in visibility_body
+    assert "this._startFramePolling(true);" in visibility_body
+    assert "this._localAudioInitiated" in visibility_body
+
+    # Guards at entry of frame polling and audio RX subscription.
+    assert 'if (typeof document !== "undefined" && document.hidden) return;' in start_poll_body
+    assert 'if (typeof document !== "undefined" && document.hidden) return;' in sub_audio_body
+
+    # Both talking/in_call and monitoring branches in set hass must gate audio RX.
+    assert hass_body.count("!this._inCall && !document.hidden && this._localAudioInitiated") >= 2
+    monitoring_branch = hass_body.split('callSensorState === "monitoring"')[1]
+    assert "this._subscribeAudioRx();" in monitoring_branch
+
+    # User-initiated audio flows mark _localAudioInitiated; cleanup resets it.
+    assert "this._localAudioInitiated = true;" in monitor_body
+    assert "this._localAudioInitiated = true;" in answer_body
+    assert "this._localAudioInitiated = true;" in call_intercom_body
+    assert "this._localAudioInitiated = true;" in toggle_mute_body
+    assert "this._localAudioInitiated = false;" in cleanup_body
+
+    # Execute extracted JS methods in Node when available to falsify runtime behavior.
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_harness = f"""
+const assert = require("assert");
+
+const listeners = {{ window: {{}}, document: {{}} }};
+global.window = {{
+  addEventListener(name, fn) {{ listeners.window[name] = fn; }},
+  removeEventListener(name, fn) {{ if (listeners.window[name] === fn) delete listeners.window[name]; }},
+}};
+global.document = {{
+  hidden: false,
+  addEventListener(name, fn) {{ listeners.document[name] = fn; }},
+  removeEventListener(name, fn) {{ if (listeners.document[name] === fn) delete listeners.document[name]; }},
+}};
+global.setTimeout = () => 0;
+
+function makeCard(hidden) {{
+  global.document.hidden = hidden;
+  const img = {{
+    _src: null,
+    get src() {{ return this._src; }},
+    set src(v) {{ this._src = v; }},
+    getAttribute(k) {{ return k === "src" ? this._src : null; }},
+    removeAttribute(k) {{ if (k === "src") this._src = null; }},
+    classList: {{ add() {{}}, remove() {{}} }},
+  }};
+  const calls = {{
+    ensureAudio: 0,
+    subscribeAudio: 0,
+    startPoll: [],
+    stopPoll: 0,
+    stopAudio: 0,
+    hangup: 0,
+    unsub: 0,
+    ctxClose: 0,
+    wsSub: 0,
+  }};
+  const card = {{
+    _config: {{
+      entity: "camera.unita_interna",
+      call_state_sensor: "sensor.stato_chiamata",
+      device_id: "dev1",
+    }},
+    _hass: null,
+    _inCall: false,
+    _callState: "idle",
+    _localAudioInitiated: false,
+    _lastStateSignature: "",
+    _audioResuming: false,
+    _audioSubscribing: false,
+    _audioSubUnsubscribe: null,
+    _audioCtx: null,
+    _mediaStream: null,
+    _nextScheduledPlayTime: 0.0,
+    _streamCallState: null,
+    shadowRoot: {{
+      getElementById(id) {{
+        if (id === "cameraStreamImg") return img;
+        return null;
+      }},
+    }},
+    _autoResolveEntities() {{}},
+    _updateDynamicContent() {{}},
+    _checkAutoAnswer() {{}},
+    _expandMasonryColumn() {{}},
+    _cleanupCall() {{ this._inCall = false; this._callState = "idle"; this._localAudioInitiated = false; }},
+    _setCallState(s) {{ this._callState = s; this._inCall = (s === "ringing" || s === "talking" || s === "monitoring"); }},
+    _ensureAudioContext() {{ calls.ensureAudio += 1; }},
+    _hangup() {{ calls.hangup += 1; }},
+    _stopFramePolling() {{ calls.stopPoll += 1; }},
+    _startFramePolling(forceRestart = false) {{
+      calls.startPoll.push(forceRestart);
+      return card._realStartFramePolling(forceRestart);
+    }},
+    _realStartFramePolling(forceRestart = false) {{{start_poll_body}}},
+    _stopAudioRx() {{
+      calls.stopAudio += 1;
+      return card._realStopAudioRx();
+    }},
+    _realStopAudioRx() {{{stop_audio_body}}},
+    _subscribeAudioRx() {{
+      calls.subscribeAudio += 1;
+      return card._realSubscribeAudioRx();
+    }},
+    async _realSubscribeAudioRx() {{{sub_audio_body}}},
+    _handlePageHide() {{{pagehide_body}}},
+    _handleVisibilityChange() {{{visibility_body}}},
+    connectedCallback() {{{connected_body}}},
+    disconnectedCallback() {{{disconnected_body}}},
+  }};
+  Object.defineProperty(card, "hass", {{
+    set(hass) {{{hass_body}}},
+    get() {{ return this._hass; }},
+  }});
+  card._boundKeyDown = () => {{}};
+  card._boundVisibilityChange = card._handleVisibilityChange.bind(card);
+  card._boundPageHide = card._handlePageHide.bind(card);
+  return {{ card, img, calls }};
+}}
+
+function makeHass(callState, calls) {{
+  return {{
+    states: {{
+      "camera.unita_interna": {{ state: "streaming", attributes: {{ access_token: "tok" }} }},
+      "sensor.stato_chiamata": {{ state: callState }},
+    }},
+    connection: {{
+      async subscribeMessage() {{
+        calls.wsSub += 1;
+        return () => {{ calls.unsub += 1; }};
+      }},
+    }},
+  }};
+}}
+
+(async () => {{
+  // 1. Background client ignores monitoring and in_call audio RX and frame polling.
+  const bg = makeCard(true);
+  bg.card.hass = makeHass("monitoring", bg.calls);
+  assert.strictEqual(bg.calls.ensureAudio, 0);
+  assert.strictEqual(bg.calls.subscribeAudio, 0);
+  assert.strictEqual(bg.calls.wsSub, 0);
+  bg.card._startFramePolling(true);
+  assert.strictEqual(bg.img.src, null);
+  await bg.card._realSubscribeAudioRx();
+  assert.strictEqual(bg.calls.wsSub, 0);
+
+  bg.card._callState = "idle";
+  bg.card._inCall = false;
+  bg.card._localAudioInitiated = true;
+  bg.card._lastStateSignature = "";
+  bg.card.hass = makeHass("in_call", bg.calls);
+  assert.strictEqual(bg.calls.ensureAudio, 0);
+  assert.strictEqual(bg.calls.subscribeAudio, 0);
+  assert.strictEqual(bg.calls.wsSub, 0);
+
+  // 2. Passive visible client does not subscribe audio RX for remote monitoring/in_call.
+  const passive = makeCard(false);
+  passive.card.hass = makeHass("monitoring", passive.calls);
+  assert.strictEqual(passive.calls.ensureAudio, 0);
+  assert.strictEqual(passive.calls.subscribeAudio, 0);
+  assert.strictEqual(passive.card._callState, "monitoring");
+
+  passive.card._callState = "idle";
+  passive.card._inCall = false;
+  passive.card._lastStateSignature = "";
+  passive.card.hass = makeHass("in_call", passive.calls);
+  assert.strictEqual(passive.calls.ensureAudio, 0);
+  assert.strictEqual(passive.calls.subscribeAudio, 0);
+  assert.strictEqual(passive.card._callState, "talking");
+
+  // 3. Active visible client subscribes audio RX for both monitoring and in_call.
+  const activeMon = makeCard(false);
+  activeMon.card._localAudioInitiated = true;
+  activeMon.card.hass = makeHass("monitoring", activeMon.calls);
+  await Promise.resolve();
+  assert.strictEqual(activeMon.calls.ensureAudio, 2);
+  assert.strictEqual(activeMon.calls.subscribeAudio, 1);
+  assert.strictEqual(activeMon.calls.wsSub, 1);
+
+  const activeCall = makeCard(false);
+  activeCall.card._localAudioInitiated = true;
+  activeCall.card.hass = makeHass("in_call", activeCall.calls);
+  await Promise.resolve();
+  assert.strictEqual(activeCall.calls.ensureAudio, 2);
+  assert.strictEqual(activeCall.calls.subscribeAudio, 1);
+  assert.strictEqual(activeCall.calls.wsSub, 1);
+
+  // 4. Visibility hidden stops polling & audio RX (closes ctx, unsubs) without hangup.
+  const vis = makeCard(false);
+  vis.card._hass = makeHass("in_call", vis.calls);
+  vis.card._inCall = true;
+  vis.card._callState = "talking";
+  vis.card._localAudioInitiated = true;
+  vis.card._nextScheduledPlayTime = 1.5;
+  vis.card._audioSubUnsubscribe = () => {{ vis.calls.unsub += 1; }};
+  vis.card._audioCtx = {{ close() {{ vis.calls.ctxClose += 1; return Promise.resolve(); }} }};
+  global.document.hidden = true;
+  vis.card._handleVisibilityChange();
+  assert.strictEqual(vis.calls.hangup, 0);
+  assert.strictEqual(vis.calls.stopPoll, 1);
+  assert.strictEqual(vis.calls.stopAudio, 1);
+  assert.strictEqual(vis.calls.unsub, 1);
+  assert.strictEqual(vis.card._audioSubUnsubscribe, null);
+  assert.strictEqual(vis.calls.ctxClose, 1);
+  assert.strictEqual(vis.card._audioCtx, null);
+  assert.strictEqual(vis.card._nextScheduledPlayTime, 0.0);
+
+  // Visibility visible resumes frame polling and audio RX only when locally initiated.
+  global.document.hidden = false;
+  vis.card._handleVisibilityChange();
+  await Promise.resolve();
+  assert.deepStrictEqual(vis.calls.startPoll, [true]);
+  assert.strictEqual(vis.calls.ensureAudio, 2);
+  assert.strictEqual(vis.calls.subscribeAudio, 1);
+  assert.strictEqual(vis.calls.wsSub, 1);
+
+  vis.card._localAudioInitiated = false;
+  vis.card._handleVisibilityChange();
+  await Promise.resolve();
+  assert.deepStrictEqual(vis.calls.startPoll, [true, true]);
+  assert.strictEqual(vis.calls.ensureAudio, 2);
+  assert.strictEqual(vis.calls.subscribeAudio, 1);
+  assert.strictEqual(vis.calls.wsSub, 1);
+
+  // When _mediaStream is active, _stopAudioRx unsubscribes RX but preserves _audioCtx.
+  const withMic = makeCard(true);
+  withMic.card._mediaStream = {{}};
+  withMic.card._audioSubUnsubscribe = () => {{ withMic.calls.unsub += 1; }};
+  withMic.card._audioCtx = {{ close() {{ withMic.calls.ctxClose += 1; return Promise.resolve(); }} }};
+  withMic.card._realStopAudioRx();
+  assert.strictEqual(withMic.calls.unsub, 1);
+  assert.strictEqual(withMic.calls.ctxClose, 0);
+  assert.ok(withMic.card._audioCtx !== null);
+
+  // 5. pagehide registered on connect, invokes stop handlers, removed on disconnect.
+  const lc = makeCard(false);
+  lc.card.connectedCallback();
+  assert.strictEqual(listeners.window.pagehide, lc.card._boundPageHide);
+  listeners.window.pagehide();
+  assert.strictEqual(lc.calls.stopPoll, 1);
+  assert.strictEqual(lc.calls.stopAudio, 1);
+  lc.card.disconnectedCallback();
+  assert.strictEqual(listeners.window.pagehide, undefined);
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", js_harness],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+            start_new_session=True,
+        )
+        assert proc.returncode == 0, f"Node background/passive isolation harness failed: {proc.stderr}"
