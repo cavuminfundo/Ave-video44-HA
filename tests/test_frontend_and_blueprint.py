@@ -11,7 +11,9 @@ TDD tests verifying:
 from __future__ import annotations
 
 import re
+import shutil
 import struct
+import subprocess
 from pathlib import Path
 try:
     import pytest
@@ -645,3 +647,134 @@ def test_card_visibility_change_does_not_hangup_call():
     assert "this._inCall" in body, (
         "_handleVisibilityChange must verify this._inCall before resuming frame polling"
     )
+
+
+# ---------------------------------------------------------------------------
+# Test Suite 9: Shared Lock Ownership Filter (Fail-Closed & Legacy WebView)
+# ---------------------------------------------------------------------------
+
+
+def test_card_lock_filter_shared_static_helper():
+    """Verify _isAveLock filters locks fail-closed in getStubConfig and _autoResolveEntities."""
+    content = CARD_PATH.read_text(encoding="utf-8")
+
+    # Legacy WebView compatibility: forbid optional chaining and nullish coalescing.
+    assert "?." not in content, "Optional chaining '?.' forbidden in ave-video44-card.js"
+    assert "??" not in content, "Nullish coalescing '??' forbidden in ave-video44-card.js"
+
+    # Shared static helper must exist and fail closed when hass.entities is missing.
+    assert re.search(r"static\s+_isAveLock\s*\(\s*hass\s*,\s*entityId\s*\)\s*\{", content), (
+        "AveVideo44Card must define static _isAveLock(hass, entityId)"
+    )
+    helper_body = _extract_js_method(content, "_isAveLock")
+    assert "hass && hass.entities" in helper_body
+    assert "hass.entities[entityId]" in helper_body
+    assert 'platform === "ave_video44"' in helper_body
+
+    # Both getStubConfig (both lock fields) and _autoResolveEntities must call _isAveLock.
+    stub_body = _extract_js_method(content, "getStubConfig")
+    assert stub_body.count("AveVideo44Card._isAveLock(hass, k)") >= 2, (
+        "getStubConfig must guard both lock_pedestrian and lock_driveway with AveVideo44Card._isAveLock(hass, k)"
+    )
+    assert re.search(
+        r"stub\.lock_pedestrian[^\n]*AveVideo44Card\._isAveLock\(hass,\s*k\)", stub_body
+    ), "getStubConfig lock_pedestrian branch must check AveVideo44Card._isAveLock(hass, k)"
+    assert re.search(
+        r"stub\.lock_driveway[^\n]*AveVideo44Card\._isAveLock\(hass,\s*k\)", stub_body
+    ), "getStubConfig lock_driveway branch must check AveVideo44Card._isAveLock(hass, k)"
+
+    resolve_body = _extract_js_method(content, "_autoResolveEntities")
+    assert "AveVideo44Card._isAveLock(hass, k)" in resolve_body, (
+        "_autoResolveEntities must filter locks with AveVideo44Card._isAveLock(hass, k)"
+    )
+    assert "translation_key" in resolve_body, (
+        "_autoResolveEntities must preserve translation_key lock matching"
+    )
+    for keyword in ("pedonale", "pedestrian", "carraio", "cancello", "driveway"):
+        assert keyword in resolve_body, (
+            f"_autoResolveEntities must preserve lock keyword fallback: {keyword}"
+        )
+
+    # Execute the extracted JS methods in Node when available to falsify runtime behavior.
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_harness = f"""
+const assert = require("assert");
+class AveVideo44Card {{
+  static _isAveLock(hass, entityId) {{{helper_body}}}
+  static getStubConfig(hass) {{{stub_body}}}
+  _autoResolveEntities(hass) {{{resolve_body}}}
+}}
+
+assert.strictEqual(AveVideo44Card._isAveLock(null, "lock.pedonale"), false);
+assert.strictEqual(AveVideo44Card._isAveLock({{}}, "lock.pedonale"), false);
+assert.strictEqual(
+  AveVideo44Card._isAveLock({{ states: {{ "lock.pedonale": {{}} }} }}, "lock.pedonale"),
+  false
+);
+assert.strictEqual(
+  AveVideo44Card._isAveLock({{ entities: {{ "lock.pedonale": {{ platform: "other" }} }} }}, "lock.pedonale"),
+  false
+);
+assert.strictEqual(
+  AveVideo44Card._isAveLock({{ entities: {{ "lock.pedonale": {{ platform: "ave_video44" }} }} }}, "lock.pedonale"),
+  true
+);
+assert.strictEqual(AveVideo44Card._isAveLock({{ entities: {{}} }}, "toString"), false);
+
+const missingReg = {{ states: {{ "lock.pedonale": {{}}, "lock.cancello": {{}} }} }};
+const stubMissing = AveVideo44Card.getStubConfig(missingReg);
+assert.strictEqual(stubMissing.lock_pedestrian, "");
+assert.strictEqual(stubMissing.lock_driveway, "");
+
+const foreignAndAve = {{
+  states: {{
+    "lock.pedonale": {{}},
+    "lock.cancello": {{}},
+    "lock.ave_pedonale": {{}},
+    "lock.ave_cancello": {{}},
+  }},
+  entities: {{
+    "lock.pedonale": {{ platform: "third_party" }},
+    "lock.cancello": {{ platform: "third_party" }},
+    "lock.ave_pedonale": {{ platform: "ave_video44" }},
+    "lock.ave_cancello": {{ platform: "ave_video44" }},
+  }},
+}};
+const stubMixed = AveVideo44Card.getStubConfig(foreignAndAve);
+assert.strictEqual(stubMixed.lock_pedestrian, "lock.ave_pedonale");
+assert.strictEqual(stubMixed.lock_driveway, "lock.ave_cancello");
+
+const instMissing = new AveVideo44Card();
+instMissing._config = {{}};
+instMissing._autoResolveEntities(missingReg);
+assert.strictEqual(instMissing._config.lock_pedestrian || "", "");
+assert.strictEqual(instMissing._config.lock_driveway || "", "");
+
+const instByKey = new AveVideo44Card();
+instByKey._config = {{}};
+instByKey._autoResolveEntities({{
+  states: {{
+    "lock.pedonale": {{}},
+    "lock.cancello": {{}},
+    "lock.front_entry": {{}},
+    "lock.side_gate": {{}},
+  }},
+  entities: {{
+    "lock.pedonale": {{ platform: "third_party", translation_key: "pedestrian" }},
+    "lock.cancello": {{ platform: "third_party", translation_key: "driveway" }},
+    "lock.front_entry": {{ platform: "ave_video44", translation_key: "pedestrian" }},
+    "lock.side_gate": {{ platform: "ave_video44", translation_key: "driveway" }},
+  }},
+}});
+assert.strictEqual(instByKey._config.lock_pedestrian, "lock.front_entry");
+assert.strictEqual(instByKey._config.lock_driveway, "lock.side_gate");
+
+const instByWord = new AveVideo44Card();
+instByWord._config = {{}};
+instByWord._autoResolveEntities(foreignAndAve);
+assert.strictEqual(instByWord._config.lock_pedestrian, "lock.ave_pedonale");
+assert.strictEqual(instByWord._config.lock_driveway, "lock.ave_cancello");
+"""
+        proc = subprocess.run([node_bin, "-e", js_harness], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Node lock filter harness failed: {proc.stderr}"

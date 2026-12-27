@@ -34,6 +34,10 @@ class AveVideo44Card extends HTMLElement {
     return document.createElement("ave-video44-card-editor");
   }
 
+  static _isAveLock(hass, entityId) {
+    return !!(hass && hass.entities && hass.entities[entityId] && hass.entities[entityId].platform === "ave_video44");
+  }
+
   static getStubConfig(hass) {
     const stub = {
       title: "AVE Video V44",
@@ -51,9 +55,9 @@ class AveVideo44Card extends HTMLElement {
         const k = keys[i];
         if (!stub.entity && k.indexOf("camera.") === 0 && (k.indexOf("unita_interna") !== -1 || k.indexOf("ave") !== -1)) {
           stub.entity = k;
-        } else if (!stub.lock_pedestrian && k.indexOf("lock.") === 0 && (k.indexOf("pedonale") !== -1 || k.indexOf("pedestrian") !== -1)) {
+        } else if (!stub.lock_pedestrian && k.indexOf("lock.") === 0 && AveVideo44Card._isAveLock(hass, k) && (k.indexOf("pedonale") !== -1 || k.indexOf("pedestrian") !== -1)) {
           stub.lock_pedestrian = k;
-        } else if (!stub.lock_driveway && k.indexOf("lock.") === 0 && (k.indexOf("carraio") !== -1 || k.indexOf("cancello") !== -1 || k.indexOf("driveway") !== -1)) {
+        } else if (!stub.lock_driveway && k.indexOf("lock.") === 0 && AveVideo44Card._isAveLock(hass, k) && (k.indexOf("carraio") !== -1 || k.indexOf("cancello") !== -1 || k.indexOf("driveway") !== -1)) {
           stub.lock_driveway = k;
         } else if (!stub.call_state_sensor && k.indexOf("sensor.") === 0 && k.indexOf("stato_chiamata") !== -1) {
           stub.call_state_sensor = k;
@@ -100,12 +104,9 @@ class AveVideo44Card extends HTMLElement {
     // substrings alone could select another brand's lock (e.g. "lock.cancello").
     // If the entity registry is unavailable, nothing is auto-picked and unlock goes
     // through this integration's own websocket command instead.
-    const registry = hass.entities || null;
-    const aveLocks = registry
-      ? keys.filter((k) => k.indexOf("lock.") === 0 && registry[k] && registry[k].platform === "ave_video44")
-      : [];
+    const aveLocks = keys.filter((k) => k.indexOf("lock.") === 0 && AveVideo44Card._isAveLock(hass, k));
     const pickLock = (translationKey, words) => {
-      const byKey = aveLocks.find((k) => registry[k].translation_key === translationKey);
+      const byKey = aveLocks.find((k) => hass.entities[k].translation_key === translationKey);
       if (byKey) return byKey;
       return aveLocks.find((k) => words.some((w) => k.indexOf(w) !== -1)) || "";
     };

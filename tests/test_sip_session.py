@@ -1,8 +1,12 @@
 """Tests for Cloud SIP Media Session SRTP/RTP decoding, packetization, and SDP negotiation."""
 
+import asyncio
 import os
+import ssl
 import struct
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from custom_components.ave_video44.core.protocol import alaw_to_pcm16, ulaw_to_pcm16
 from custom_components.ave_video44.core.sip_session import (
@@ -322,9 +326,22 @@ def test_build_invite_packet_pcma_first_and_sdp_suite_retention():
         srtp_audio_key="aXVsaWFuMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
         srtp_video_key="dmlkZW8xMjM0NTY3ODkwMTIzNDU2Nzg5MDE=",
     )
-    assert "a=crypto" not in invite and "RTP/SAVP" not in invite
-    assert "m=audio 10000 RTP/AVP 8 0 101" in invite
+    assert "m=audio 10000 RTP/SAVP 8 0 101" in invite
+    assert "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:aXVsaWFuMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=" in invite
     assert invite.index("a=rtpmap:8 PCMA/8000") < invite.index("a=rtpmap:0 PCMU/8000")
+
+    plain_invite = session.build_invite_packet(
+        cseq=2,
+        local_ip="192.168.1.50",
+        audio_port=10000,
+        video_port=10002,
+        srtp_audio_key=None,
+        srtp_video_key=None,
+        offer_srtp=False,
+    )
+    assert "a=crypto" not in plain_invite and "RTP/SAVP" not in plain_invite
+    assert "m=audio 10000 RTP/AVP 8 0 101" in plain_invite
+    assert "m=video 10002 RTP/AVP 96" in plain_invite
 
     # Verify parse_200_ok_sdp keeps first suite and does not overwrite with subsequent _32
     multi_crypto_sdp = (
@@ -341,3 +358,273 @@ def test_build_invite_packet_pcma_first_and_sdp_suite_retention():
     parsed = CloudSipMediaSession.parse_200_ok_sdp(multi_crypto_sdp)
     assert parsed["callee_audio_suite"] == "AES_CM_128_HMAC_SHA1_80"
     assert parsed["callee_audio_key"] == "Zmlyc3Rfc3VpdGVfa2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTA="
+
+
+@pytest.mark.asyncio
+async def test_sip_invite_offers_srtp_and_falls_back_to_plain_rtp_on_488(monkeypatch):
+    """Verify INVITE offers SRTP first, ACKs 488 with To tag, falls back to RTP/AVP, and handles 407."""
+    monkeypatch.setattr(CloudSipMediaSession, "_last_session_stop_ts", 0.0)
+    session = CloudSipMediaSession(
+        device_id="dev488",
+        sip_username="sip:user@eu.open-sips.gvs-icloud.com",
+        sip_password="secret",
+        target_sip_uri="sip:target@eu.open-sips.gvs-icloud.com",
+    )
+
+    sent_packets: list[str] = []
+    mock_reader = AsyncMock()
+    mock_writer = MagicMock()
+    mock_writer.write = MagicMock(side_effect=lambda data: sent_packets.append(data.decode("utf-8")))
+    mock_writer.drain = AsyncMock()
+    mock_writer.close = MagicMock()
+    mock_writer.wait_closed = AsyncMock()
+    mock_writer.get_extra_info = MagicMock(return_value=("47.254.152.100", 8061))
+
+    plain_sdp = (
+        "v=0\r\n"
+        "c=IN IP4 47.254.152.181\r\n"
+        "m=audio 58828 RTP/AVP 8 101\r\n"
+        "m=video 50468 RTP/AVP 96\r\n"
+    )
+    responses = [
+        ("SIP/2.0 200 OK", {"content-length": "0"}, ""),
+        (
+            "SIP/2.0 488 Not Acceptable Here",
+            {"to": "<sip:target@eu.open-sips.gvs-icloud.com>;tag=srv488"},
+            "",
+        ),
+        (
+            "SIP/2.0 407 Proxy Authentication Required",
+            {
+                "to": "<sip:target@eu.open-sips.gvs-icloud.com>;tag=srv407",
+                "proxy-authenticate": 'Digest realm="eu.open-sips.gvs-icloud.com", nonce="n123"',
+            },
+            "",
+        ),
+        (
+            "SIP/2.0 200 OK",
+            {
+                "to": "<sip:target@eu.open-sips.gvs-icloud.com>;tag=srv200",
+                "contact": "<sip:target@47.254.152.100:8061>",
+                "content-length": str(len(plain_sdp)),
+            },
+            plain_sdp,
+        ),
+    ]
+
+    async def _mock_read():
+        if responses:
+            return responses.pop(0)
+        await asyncio.Event().wait()
+        return "SIP/2.0 200 OK", {}, ""
+
+    session._read_sip_msg = _mock_read
+    session.wait_for_first_frame = AsyncMock(return_value=b"\xff\xd8f\xff\xd9")
+
+    fake_proc = MagicMock()
+    fake_proc.stdout = AsyncMock()
+    fake_proc.stdout.read = AsyncMock(return_value=b"")
+    fake_proc.wait = AsyncMock()
+    fake_proc.terminate = MagicMock()
+    fake_proc.kill = MagicMock()
+
+    with patch("asyncio.open_connection", AsyncMock(return_value=(mock_reader, mock_writer))), \
+         patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)), \
+         patch("asyncio.sleep", AsyncMock()):
+        started = await session.async_start()
+        assert started is True
+        assert session.negotiated_plain_rtp is True
+        assert session._audio_proto == "RTP/AVP"
+        assert session._use_srtp_tx is False
+        assert session._srtp_tx_audio_key is None
+        with open(session._sdp_path, "r", encoding="utf-8") as sdp_file:
+            local_sdp = sdp_file.read()
+        assert "RTP/AVP 96" in local_sdp and "a=crypto" not in local_sdp
+        await session.async_stop()
+
+    invites = [p for p in sent_packets if p.startswith("INVITE ")]
+    acks = [p for p in sent_packets if p.startswith("ACK ")]
+    assert len(invites) == 3
+    assert "RTP/SAVP" in invites[0] and "a=crypto:1" in invites[0]
+    assert "RTP/AVP" in invites[1] and "RTP/SAVP" not in invites[1] and "a=crypto" not in invites[1]
+    assert "Proxy-Authorization:" in invites[2]
+    assert "RTP/AVP" in invites[2] and "RTP/SAVP" not in invites[2] and "a=crypto" not in invites[2]
+    assert any("CSeq: 1 ACK" in a and "tag=srv488" in a for a in acks)
+    assert any("CSeq: 2 ACK" in a and "tag=srv407" in a for a in acks)
+
+
+@pytest.mark.asyncio
+async def test_sip_tls_cert_verification_error_fails_closed_without_tcp_fallback(monkeypatch):
+    """Verify SSLCertVerificationError fails closed without attempting TCP 5060 fallback."""
+    monkeypatch.setattr(CloudSipMediaSession, "_last_session_stop_ts", 0.0)
+    session = CloudSipMediaSession(
+        device_id="dev_tls_fail",
+        sip_username="sip:user@eu.open-sips.gvs-icloud.com",
+        sip_password="secret",
+        target_sip_uri="sip:target@eu.open-sips.gvs-icloud.com",
+    )
+
+    mock_open = AsyncMock(side_effect=ssl.SSLCertVerificationError(1, "certificate verify failed"))
+    with patch("asyncio.open_connection", mock_open):
+        started = await session.async_start()
+
+    assert started is False
+    mock_open.assert_awaited_once()
+    assert mock_open.call_args.args[1] == 8061
+    assert mock_open.call_args.kwargs.get("ssl") is not None
+    assert session._audio_sock is None
+    assert session._video_sock is None
+    assert session._rtcp_sock is None
+
+
+@pytest.mark.asyncio
+async def test_sip_tls_8061_falls_back_to_tcp_5060_and_retries_register_on_timeout(monkeypatch):
+    """Verify TLS 8061 reachability error falls back to TCP 5060 and keeps TCP on REGISTER retry."""
+    monkeypatch.setattr(CloudSipMediaSession, "_last_session_stop_ts", 0.0)
+    session = CloudSipMediaSession(
+        device_id="dev_tcp_fb",
+        sip_username="sip:user@eu.open-sips.gvs-icloud.com",
+        sip_password="secret",
+        target_sip_uri="sip:target@eu.open-sips.gvs-icloud.com",
+        prefer_plain_rtp=True,
+    )
+
+    sent_packets: list[str] = []
+    connect_ports: list[int] = []
+    mock_reader = AsyncMock()
+    mock_writer = MagicMock()
+    mock_writer.write = MagicMock(side_effect=lambda data: sent_packets.append(data.decode("utf-8")))
+    mock_writer.drain = AsyncMock()
+    mock_writer.close = MagicMock()
+    mock_writer.wait_closed = AsyncMock()
+    mock_writer.get_extra_info = MagicMock(return_value=("47.254.152.181", 5060))
+
+    async def _mock_open(host, port, **kwargs):
+        connect_ports.append(port)
+        if port == 8061:
+            raise OSError("TLS port unreachable")
+        return mock_reader, mock_writer
+
+    plain_sdp_no_c = "v=0\r\nm=audio 58828 RTP/AVP 8\r\nm=video 50468 RTP/AVP 96\r\n"
+    responses = [
+        asyncio.TimeoutError(),
+        ("SIP/2.0 200 OK", {"content-length": "0"}, ""),
+        (
+            "SIP/2.0 200 OK",
+            {"contact": "<sip:target@47.254.152.181:5060>", "content-length": str(len(plain_sdp_no_c))},
+            plain_sdp_no_c,
+        ),
+    ]
+
+    async def _mock_read():
+        if not responses:
+            await asyncio.Event().wait()
+            return "SIP/2.0 200 OK", {}, ""
+        item = responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    session._read_sip_msg = _mock_read
+    session.wait_for_first_frame = AsyncMock(return_value=b"\xff\xd8f\xff\xd9")
+
+    fake_proc = MagicMock()
+    fake_proc.stdout = AsyncMock()
+    fake_proc.stdout.read = AsyncMock(return_value=b"")
+    fake_proc.wait = AsyncMock()
+    fake_proc.terminate = MagicMock()
+    fake_proc.kill = MagicMock()
+
+    with patch("asyncio.open_connection", side_effect=_mock_open), \
+         patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)), \
+         patch("asyncio.sleep", AsyncMock()):
+        started = await session.async_start()
+        assert started is True
+        assert session._sip_transport == "TCP"
+        assert session._sip_peer_ip == "47.254.152.181"
+        assert session._remote_ip == "47.254.152.181"
+        await session.async_stop()
+
+    assert connect_ports == [8061, 5060, 5060]
+    assert sent_packets
+    assert all("Via: SIP/2.0/TCP" in p for p in sent_packets)
+    assert all("SIP/2.0/TLS" not in p and "transport=tls" not in p for p in sent_packets)
+
+
+def test_generate_local_sdp_and_parse_200_ok_video_proto_anti_downgrade():
+    """Verify parse_200_ok_sdp defaults to RTP/SAVP and _generate_local_sdp prevents downgrade."""
+    empty = CloudSipMediaSession.parse_200_ok_sdp("")
+    assert empty["audio_proto"] == "RTP/SAVP"
+    assert empty["video_proto"] == "RTP/SAVP"
+
+    mixed_a = CloudSipMediaSession.parse_200_ok_sdp(
+        "v=0\r\nm=audio 1000 RTP/AVP 8\r\nm=video 1002 RTP/SAVP 96\r\n"
+    )
+    assert mixed_a["audio_proto"] == "RTP/AVP"
+    assert mixed_a["video_proto"] == "RTP/SAVP"
+
+    mixed_v = CloudSipMediaSession.parse_200_ok_sdp(
+        "v=0\r\nm=audio 1000 RTP/SAVP 8\r\nm=video 1002 RTP/AVP 96\r\n"
+    )
+    assert mixed_v["audio_proto"] == "RTP/SAVP"
+    assert mixed_v["video_proto"] == "RTP/AVP"
+
+    session = CloudSipMediaSession(
+        device_id="anti_dg",
+        sip_username="sip:user@example.com",
+        sip_password="pass",
+        target_sip_uri="sip:target@example.com",
+    )
+    no_key_savp = session._generate_local_sdp(5000, "AES_CM_128_HMAC_SHA1_80", "", "", video_proto="RTP/SAVP")
+    assert "m=video 5000 RTP/SAVP 96" in no_key_savp
+    assert "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:" in no_key_savp
+
+    key_with_avp = session._generate_local_sdp(5000, "AES_CM_128_HMAC_SHA1_80", "KEY", "", video_proto="RTP/AVP")
+    assert "m=video 5000 RTP/SAVP 96" in key_with_avp
+    assert "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:KEY" in key_with_avp
+
+    plain_avp = session._generate_local_sdp(5000, "AES_CM_128_HMAC_SHA1_80", "", "", video_proto="RTP/AVP")
+    assert "m=video 5000 RTP/AVP 96" in plain_avp
+    assert "a=crypto" not in plain_avp
+
+
+@pytest.mark.asyncio
+async def test_async_stop_closes_udp_sockets_when_open_connection_fails(monkeypatch):
+    """Verify UDP sockets are closed and state reset when open_connection fails before session opens."""
+    import socket as real_socket_mod
+
+    monkeypatch.setattr(CloudSipMediaSession, "_last_session_stop_ts", 0.0)
+    on_term = MagicMock()
+    session = CloudSipMediaSession(
+        device_id="dev_fd_leak",
+        sip_username="sip:user@eu.open-sips.gvs-icloud.com",
+        sip_password="secret",
+        target_sip_uri="sip:target@eu.open-sips.gvs-icloud.com",
+        on_terminated=on_term,
+    )
+    session._rx_buf.extend(b"stale")
+    session._audio_relay_locked = True
+    session._cloud_session_started = True
+
+    created_sockets: list[real_socket_mod.socket] = []
+    orig_socket = real_socket_mod.socket
+
+    def _track_socket(*args, **kwargs):
+        sock = orig_socket(*args, **kwargs)
+        created_sockets.append(sock)
+        return sock
+
+    with patch("custom_components.ave_video44.core.sip_session.socket.socket", side_effect=_track_socket), \
+         patch("asyncio.open_connection", AsyncMock(side_effect=OSError("network down"))):
+        started = await session.async_start()
+
+    assert started is False
+    assert len(created_sockets) >= 3
+    assert all(s.fileno() == -1 for s in created_sockets)
+    assert session._audio_sock is None
+    assert session._video_sock is None
+    assert session._rtcp_sock is None
+    assert len(session._rx_buf) == 0
+    assert session._audio_relay_locked is False
+    assert session._cloud_session_started is False
+    on_term.assert_not_called()

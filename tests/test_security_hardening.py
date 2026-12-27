@@ -366,3 +366,83 @@ async def test_video_udp_relay_loop_forwards_srtp_from_cloud_relay_ip():
     mock_video_sock.sendto.assert_any_call(video_pkt, ("127.0.0.1", 55000))
 
 
+def test_plain_rtp_cloud_relay_asymmetry_learns_global_ip_and_blocks_lan_multicast_loopback():
+    """Verify RTP/AVP learns one global Cloud relay IP and rejects LAN, multicast, loopback, and hijack."""
+    sess = CloudSipMediaSession(
+        sip_username="sip:user@eu.open-sips.gvs-icloud.com",
+        sip_config={},
+        device_id="9991",
+    )
+    sess._cloud_session_started = True
+    sess._audio_proto = "RTP/AVP"
+    sess._sip_peer_ip = "47.254.152.100"
+    sess._remote_ip = "192.168.1.50"
+    sess._remote_audio_port = 12000
+    # Simulate _ffmpeg_audio_port relay having already incremented _audio_rx_pkts.
+    sess._audio_rx_pkts = 5
+
+    rtp_pcma = b"\x80\x08\x00\x05\x00\x00\x00\xa0\x12\x34\x56\x78" + (b"\xd5" * 160)
+    received: list[bytes] = []
+    sess.add_rx_pcm16_callback(received.append)
+
+    mock_sock = MagicMock()
+    sess._audio_sock = mock_sock
+
+    # Block LAN, private, multicast, and invalid sources
+    for bad_addr in [
+        ("192.168.1.250", 31000),
+        ("10.0.0.9", 31001),
+        ("224.0.0.1", 31002),
+        ("not-an-ip", 31003),
+    ]:
+        mock_sock.recvfrom = MagicMock(side_effect=[(rtp_pcma, bad_addr), BlockingIOError()])
+        sess._process_inbound_audio_socket()
+        assert sess._remote_ip == "192.168.1.50"
+        assert sess._remote_audio_port == 12000
+        assert sess._audio_relay_locked is False
+
+    assert len(received) == 0
+
+    # Loopback packets are accepted without overwriting _remote_ip or locking the relay
+    for lo_addr in [("127.0.0.1", 5555), ("::1", 5556)]:
+        mock_sock.recvfrom = MagicMock(side_effect=[(rtp_pcma, lo_addr), BlockingIOError()])
+        sess._process_inbound_audio_socket()
+        assert sess._remote_ip == "192.168.1.50"
+        assert sess._remote_audio_port == 12000
+        assert sess._audio_relay_locked is False
+
+    # First global unicast Cloud relay packet latches _remote_ip and locks relay
+    mock_sock.recvfrom = MagicMock(side_effect=[(rtp_pcma, ("47.254.152.181", 34560)), BlockingIOError()])
+    sess._process_inbound_audio_socket()
+    assert sess._remote_ip == "47.254.152.181"
+    assert sess._remote_audio_port == 34560
+    assert sess._audio_relay_locked is True
+
+    # Subsequent different global IP cannot hijack the locked relay
+    mock_sock.recvfrom = MagicMock(side_effect=[(rtp_pcma, ("8.8.8.8", 44444)), BlockingIOError()])
+    sess._process_inbound_audio_socket()
+    assert sess._remote_ip == "47.254.152.181"
+    assert sess._remote_audio_port == 34560
+
+    # Unconfigured trusted set fails closed once a Cloud session has started
+    sess._remote_ip = None
+    assert sess._is_trusted_udp_source(("47.254.152.181", 34560)) is False
+
+    # Also verify learning succeeds when _remote_ip equals _sip_peer_ip or _sip_domain
+    for initial_remote in ("47.254.152.100", "eu.open-sips.gvs-icloud.com"):
+        sess2 = CloudSipMediaSession(
+            sip_username="sip:user@eu.open-sips.gvs-icloud.com",
+            sip_config={},
+            device_id="9992",
+        )
+        sess2._cloud_session_started = True
+        sess2._audio_proto = "RTP/AVP"
+        sess2._sip_peer_ip = "47.254.152.100"
+        sess2._remote_ip = initial_remote
+        assert sess2._can_learn_cloud_rtp_relay(("47.254.152.181", 34560)) is True
+        assert sess2._can_learn_cloud_rtp_relay(("224.0.0.1", 34560)) is False
+        assert sess2._can_learn_cloud_rtp_relay(("127.0.0.1", 34560)) is False
+        assert sess2._can_learn_cloud_rtp_relay(("::1", 34560)) is False
+
+
+

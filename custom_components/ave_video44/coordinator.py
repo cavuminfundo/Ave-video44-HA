@@ -89,6 +89,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
 
         self.sip_session = AveSipSession()
         self.cloud_sip_sessions: Dict[str, CloudSipMediaSession] = {}
+        self._plain_rtp_devices: set[str] = set()
+        self._relogin_lock = asyncio.Lock()
         self._audio_rx_callbacks: Set[Callable[[bytes], None]] = set()
         self._wake_events: Dict[str, asyncio.Event] = {}
         self._wake_lock = asyncio.Lock()
@@ -293,19 +295,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     mon_num = "1"
 
             # Check for Cloud SIP session (TS-SMART 2-wire intercom)
-            intercom_info = dev.get("deviceIntercomInfo") if dev else None
-            target_sip_uri = None
-            if isinstance(intercom_info, dict):
-                u = intercom_info.get("username", "")
-                if str(u).startswith("sip:"):
-                    target_sip_uri = str(u)
-            elif isinstance(intercom_info, list) and intercom_info:
-                for item in intercom_info:
-                    if isinstance(item, dict):
-                        u = item.get("username", "")
-                        if str(u).startswith("sip:"):
-                            target_sip_uri = str(u)
-                            break
+            target_sip_uri = self._get_target_sip_uri(dev)
 
             started_sip = False
             if target_sip_uri and self.api:
@@ -336,9 +326,11 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         except Exception:
                             pass
 
+                    prefer_plain_rtp = dev_str in self._plain_rtp_devices
                     try:
+                        token_before = getattr(self.api, "token", None)
                         sip_acct = await self.api.get_sip_account(dev_str)
-                        if not (isinstance(sip_acct, dict) and sip_acct.get("username")) and await self._async_relogin():
+                        if not (isinstance(sip_acct, dict) and sip_acct.get("username")) and await self._async_relogin(failed_token=token_before):
                             sip_acct = await self.api.get_sip_account(dev_str)
                         if isinstance(sip_acct, dict) and sip_acct.get("username") and sip_acct.get("password"):
                             user_id = str(
@@ -371,6 +363,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                                 sender_name="Citofono",
                                 ffmpeg_binary=ffmpeg_bin,
                                 enable_audio=enable_audio,
+                                prefer_plain_rtp=prefer_plain_rtp,
                             )
                             for cb in list(self._audio_rx_callbacks):
                                 if hasattr(session, "add_rx_pcm16_callback"):
@@ -379,7 +372,11 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                             started_sip = await session.async_start()
                             if not started_sip:
                                 self.cloud_sip_sessions.pop(dev_str, None)
+                                if prefer_plain_rtp:
+                                    self._plain_rtp_devices.discard(dev_str)
                             else:
+                                if getattr(session, "negotiated_plain_rtp", False) is True:
+                                    self._plain_rtp_devices.add(dev_str)
                                 self.notify_frame_read(dev_str)
                                 old_task = self._watchdog_tasks.pop(dev_str, None)
                                 if old_task and not old_task.done():
@@ -389,6 +386,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                                 )
                     except Exception as sip_err:
                         self.cloud_sip_sessions.pop(dev_str, None)
+                        if prefer_plain_rtp:
+                            self._plain_rtp_devices.discard(dev_str)
                         _LOGGER.debug("Could not start CloudSipMediaSession: %s", sip_err)
 
             if started_sip:
@@ -550,19 +549,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             return None
 
         dev = next((d for d in self.devices if str(d.get("deviceId")) == dev_str), None)
-        intercom_info = dev.get("deviceIntercomInfo") if dev else None
-        target_sip_uri = None
-        if isinstance(intercom_info, dict):
-            u = intercom_info.get("username", "")
-            if str(u).startswith("sip:"):
-                target_sip_uri = str(u)
-        elif isinstance(intercom_info, list) and intercom_info:
-            for item in intercom_info:
-                if isinstance(item, dict):
-                    u = item.get("username", "")
-                    if str(u).startswith("sip:"):
-                        target_sip_uri = str(u)
-                        break
+        target_sip_uri = self._get_target_sip_uri(dev)
 
         if not target_sip_uri:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -577,6 +564,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 mon_num = "1"
 
         session = None
+        prefer_plain_rtp = dev_str in self._plain_rtp_devices
         try:
             sip_acct = await self.api.get_sip_account(dev_str)
             if not (isinstance(sip_acct, dict) and sip_acct.get("username") and sip_acct.get("password")):
@@ -615,13 +603,18 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 sender_name="Citofono",
                 ffmpeg_binary=ffmpeg_bin,
                 enable_audio=enable_audio,
+                prefer_plain_rtp=prefer_plain_rtp,
             )
             started = await session.async_start()
             if not started:
+                if prefer_plain_rtp:
+                    self._plain_rtp_devices.discard(dev_str)
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 _LOGGER.warning("pre-renew failed stage=start_false elapsed_ms=%d reason=start_failed", elapsed_ms)
                 await session.async_stop()
                 return None
+            if getattr(session, "negotiated_plain_rtp", False) is True:
+                self._plain_rtp_devices.add(dev_str)
             return session
         except asyncio.CancelledError:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -633,6 +626,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     pass
             raise
         except Exception as err:
+            if prefer_plain_rtp:
+                self._plain_rtp_devices.discard(dev_str)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             _LOGGER.warning("pre-renew failed stage=exception elapsed_ms=%d reason=%s", elapsed_ms, type(err).__name__)
             if session:
@@ -807,6 +802,26 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         _LOGGER.debug("Error querying monitoring list for %s: %s", dev_id, err)
         return discovered
 
+    def _get_target_sip_uri(self, dev: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Return target Cloud SIP URI for device, if configured."""
+        intercom_info = dev.get("deviceIntercomInfo") if dev else None
+        if isinstance(intercom_info, dict):
+            u = intercom_info.get("username", "")
+            if str(u).startswith("sip:"):
+                return str(u)
+        elif isinstance(intercom_info, list) and intercom_info:
+            for item in intercom_info:
+                if isinstance(item, dict):
+                    u = item.get("username", "")
+                    if str(u).startswith("sip:"):
+                        return str(u)
+        return None
+
+    def _device_supports_cloud_sip(self, dev_str: str) -> bool:
+        """Return True if device has a configured Cloud SIP URI."""
+        dev = next((d for d in self.devices if str(d.get("deviceId")) == dev_str), None)
+        return bool(self._get_target_sip_uri(dev))
+
     def _sender_user_id(self, dev: Optional[Dict[str, Any]]) -> str:
         """Numeric id of the signed-in AVE account, sent as SIP ``senderId``."""
         entry_data = getattr(getattr(self, "entry", None), "data", None) or {}
@@ -818,34 +833,42 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
             or ""
         )
 
-    async def _async_relogin(self) -> bool:
+    async def _async_relogin(self, failed_token: Optional[str] = None) -> bool:
         """Sign in again with the stored password and persist the new session.
 
         The AVE account allows one signed-in client at a time, so the session is
         lost whenever the phone app signs in. Signing in here logs the app out.
         """
-        entry = getattr(self, "config_entry", None) or getattr(self, "entry", None)
-        data = getattr(entry, "data", None) or {}
-        account, password = data.get(CONF_ACCOUNT), data.get(CONF_PASSWORD)
-        if not (self.api and account and password):
-            return False
-        try:
-            await self.api.login_with_password(account, password)
-        except Exception as err:
-            _LOGGER.warning("AVE re-login failed: %s", err)
-            return False
-        _LOGGER.info("AVE session expired; signed in again")
-        if hasattr(self.hass, "config_entries") and hasattr(self.hass.config_entries, "async_update_entry"):
-            new_data = dict(data)
-            new_data["token"] = self.api.token
-            new_data["session_id"] = self.api.session_id
-            if getattr(self.api, "user_id", None):
-                new_data["user_id"] = self.api.user_id
+        async with self._relogin_lock:
+            if (
+                failed_token
+                and self.api
+                and self.api.token
+                and self.api.token != failed_token
+            ):
+                return True
+            entry = getattr(self, "config_entry", None) or getattr(self, "entry", None)
+            data = getattr(entry, "data", None) or {}
+            account, password = data.get(CONF_ACCOUNT), data.get(CONF_PASSWORD)
+            if not (self.api and account and password):
+                return False
             try:
-                self.hass.config_entries.async_update_entry(entry, data=new_data)
+                await self.api.login_with_password(account, password)
             except Exception as err:
-                _LOGGER.debug("Could not persist refreshed session: %s", err)
-        return True
+                _LOGGER.warning("AVE re-login failed: %s", err)
+                return False
+            _LOGGER.info("AVE session expired; signed in again")
+            if hasattr(self.hass, "config_entries") and hasattr(self.hass.config_entries, "async_update_entry"):
+                new_data = dict(data)
+                new_data["token"] = self.api.token
+                new_data["session_id"] = self.api.session_id
+                if getattr(self.api, "user_id", None):
+                    new_data["user_id"] = self.api.user_id
+                try:
+                    self.hass.config_entries.async_update_entry(entry, data=new_data)
+                except Exception as err:
+                    _LOGGER.debug("Could not persist refreshed session: %s", err)
+            return True
 
     @staticmethod
     def _classify_unlock_response(resp: Any) -> str:
@@ -901,7 +924,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         * At most one command reaches the gate per request: the fallback endpoint is
           used only when the first one gave an explicit, well-formed rejection.
         """
-        dev_str = str(device_id)
+        dev_str = self.resolve_target_device_id(device_id) or str(device_id)
         lock_str = str(lock_id)
         if lock_str not in ("1", "2"):
             return self._unlock_result(False, False, "invalid_lock_id")
@@ -912,21 +935,22 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         def remaining() -> float:
             return deadline - loop.time()
 
+        has_cloud_sip = self._device_supports_cloud_sip(dev_str)
         was_idle = (
-            (self.call_state == "idle")
-            or (dev_str not in self.cloud_sip_sessions)
-            or (not self.cloud_sip_sessions[dev_str].is_active)
-        )
+            self.call_state == "idle"
+            or dev_str not in self.cloud_sip_sessions
+            or not self.cloud_sip_sessions[dev_str].is_active
+        ) if has_cloud_sip else (self.call_state == "idle")
 
         if not self.api:
             return self._unlock_result(False, False, "no_api")
 
         try:
             if was_idle:
-                _LOGGER.info("Waking camera for cold unlock on device %s (lock %s)", device_id, lock_str)
+                _LOGGER.info("Waking camera for cold unlock on device %s (lock %s)", dev_str, lock_str)
                 try:
                     await asyncio.wait_for(
-                        self.async_wake_camera(device_id, monitoring_device_number="1"),
+                        self.async_wake_camera(dev_str, monitoring_device_number="1"),
                         timeout=max(0.1, remaining()),
                     )
                 except asyncio.TimeoutError:
@@ -936,6 +960,9 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 # On 2-wire terminals the cloud accepts the unlock command at any time,
                 # but the gate only acts on it while a call to the terminal is up.
                 sess = self.cloud_sip_sessions.get(dev_str)
+                if has_cloud_sip and sess is None:
+                    _LOGGER.warning("unlock aborted: call to terminal %s did not start", dev_str)
+                    return self._unlock_result(False, False, "call_not_connected")
                 wait_fn = getattr(sess, "wait_for_sip_connected", None) if sess else None
                 if callable(wait_fn):
                     connected = False
@@ -985,8 +1012,9 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     reason = "wake_timeout"
                     break
                 try:
+                    token_before = getattr(self.api, "token", None)
                     resp: Any = await call()
-                    if AveCloudApi.is_auth_error(resp) and remaining() > 0 and await self._async_relogin():
+                    if AveCloudApi.is_auth_error(resp) and remaining() > 0 and await self._async_relogin(failed_token=token_before):
                         # Refused before reaching the gate, so one retry is safe.
                         self._log_unlock_call(dev_str, lock_str, was_idle, func_name, resp)
                         resp = await call()
@@ -1016,7 +1044,7 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
         finally:
             if was_idle:
                 try:
-                    await self.async_hangup_call(device_id)
+                    await self.async_hangup_call(dev_str)
                 except Exception as err:
                     _LOGGER.debug("Hangup after unlock failed on %s: %s", dev_str, err)
 
@@ -1048,7 +1076,8 @@ class AveVideo44Coordinator(DataUpdateCoordinator[Dict[str, Any]]):
                         _LOGGER.warning("Ignoring invalid device IP for %s", device_id)
                     else:
                         if not addr.is_loopback and not addr.is_unspecified:
-                            return f"rtsp://{addr}:554/live/{stream_path}"
+                            host = f"[{addr}]" if addr.version == 6 else str(addr)
+                            return f"rtsp://{host}:554/live/{stream_path}"
 
         if self.active_rtsp_url and str(self.active_device_id) == str(device_id):
             if _is_safe_media_url(self.active_rtsp_url):

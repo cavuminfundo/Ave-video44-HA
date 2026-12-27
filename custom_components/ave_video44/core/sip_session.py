@@ -6,6 +6,7 @@ import collections
 import functools
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -477,6 +478,7 @@ class CloudSipMediaSession:
         on_terminated: Optional[Callable[[], None]] = None,
         enable_audio: bool = True,
         sip_config: Optional[Dict[str, Any]] = None,
+        prefer_plain_rtp: bool = False,
     ) -> None:
         self.device_id = _sanitize_device_id(device_id)
         self.sip_username = str(sip_username or "")
@@ -489,6 +491,12 @@ class CloudSipMediaSession:
         self.on_terminated = on_terminated
         self.enable_audio: bool = enable_audio
         self.sip_config: Dict[str, Any] = sip_config or {}
+        self.prefer_plain_rtp = prefer_plain_rtp
+        self.negotiated_plain_rtp: bool = False
+        self._sip_transport: str = "TLS"
+        self._sip_peer_ip: Optional[str] = None
+        self._audio_relay_locked: bool = False
+        self._cloud_session_started: bool = False
 
         # Extract user & domain, e.g. "sip:2114136144349364224@eu.open-sips.gvs-icloud.com"
         clean = self.sip_username
@@ -695,8 +703,30 @@ class CloudSipMediaSession:
             if val:
                 trusted.add(val)
         if not trusted:
-            return True
+            return not self._cloud_session_started
         return src_ip in trusted
+
+    def _can_learn_cloud_rtp_relay(self, addr: Any) -> bool:
+        """Allow one-time Symmetric RTP learning from a global Cloud relay on RTP/AVP."""
+        if self._audio_relay_locked or not isinstance(addr, tuple) or len(addr) < 2:
+            return False
+        try:
+            src_ip = ipaddress.ip_address(str(addr[0]))
+        except ValueError:
+            return False
+        if not (src_ip.is_global and not src_ip.is_multicast):
+            return False
+        remote = str(self._remote_ip or "").strip()
+        if (
+            not remote
+            or remote == self._sip_domain
+            or (self._sip_peer_ip and remote == self._sip_peer_ip)
+        ):
+            return True
+        try:
+            return not ipaddress.ip_address(remote).is_global
+        except ValueError:
+            return True
 
     def _run_stall_watchdog(self, loop_thread_id: int) -> None:
         """Daemon thread monitoring event loop heartbeat for stalls."""
@@ -786,7 +816,8 @@ class CloudSipMediaSession:
             "remote_ip": "",
             "remote_audio_port": 0,
             "remote_video_port": 0,
-            "audio_proto": "RTP/AVP",
+            "audio_proto": "RTP/SAVP",
+            "video_proto": "RTP/SAVP",
             "audio_payload_type": None,
             "crypto_suite": "AES_CM_128_HMAC_SHA1_80",
             "crypto_key": "",
@@ -826,6 +857,8 @@ class CloudSipMediaSession:
                 parts = line.split()
                 if len(parts) > 1 and parts[1].isdigit():
                     res["remote_video_port"] = int(parts[1])
+                if len(parts) > 2:
+                    res["video_proto"] = parts[2].strip().upper()
             elif line.startswith("a=crypto:") and current_media == "video":
                 parts = line.split()
                 if len(parts) >= 3 and not res.get("crypto_key"):
@@ -843,20 +876,26 @@ class CloudSipMediaSession:
         return res
 
     def _generate_local_sdp(
-        self, ffmpeg_port: int, crypto_suite: str, crypto_key: str, video_fmtp: str
+        self,
+        ffmpeg_port: int,
+        crypto_suite: str,
+        crypto_key: str,
+        video_fmtp: str,
+        video_proto: str = "RTP/SAVP",
     ) -> str:
-        """Generate SDP descriptor file for local FFmpeg SRTP listener."""
+        """Generate SDP descriptor file for local FFmpeg SRTP/RTP listener."""
+        is_plain = (str(video_proto).upper() == "RTP/AVP") and not crypto_key
         lines = [
             "v=0",
             "o=- 0 0 IN IP4 127.0.0.1",
             "s=CloudSipSession",
             "c=IN IP4 127.0.0.1",
             "t=0 0",
-            f"m=video {ffmpeg_port} {'RTP/SAVP' if crypto_key else 'RTP/AVP'} 96",
+            f"m=video {ffmpeg_port} {'RTP/AVP' if is_plain else 'RTP/SAVP'} 96",
             "a=rtpmap:96 H264/90000",
             f"a=fmtp:96 {video_fmtp}" if video_fmtp else "a=fmtp:96 packetization-mode=1",
         ]
-        if crypto_key:
+        if not is_plain:
             lines.append(f"a=crypto:1 {crypto_suite} inline:{crypto_key}")
         lines.append("")
         return "\r\n".join(lines)
@@ -917,6 +956,28 @@ class CloudSipMediaSession:
 
         await asyncio.to_thread(_remove)
 
+    def _build_sip_ack(
+        self,
+        request_uri: str,
+        cseq: int,
+        to_header: str,
+        branch_prefix: str = "inv",
+        route_headers: Optional[List[str]] = None,
+    ) -> str:
+        """Build SIP ACK request matching the active transport."""
+        lines = [
+            f"ACK {request_uri} SIP/2.0",
+            f"Via: SIP/2.0/{self._sip_transport} {self._local_ip}:5060;branch=z9hG4bK-{branch_prefix}-{cseq}",
+            f"To: {to_header}",
+            f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}",
+            f"Call-ID: {self._call_id}",
+            f"CSeq: {cseq} ACK",
+        ]
+        if route_headers:
+            lines.extend(route_headers)
+        lines.extend(["Content-Length: 0", "", ""])
+        return "\r\n".join(lines)
+
     def build_register_packet(self, cseq: int = 1, auth: Optional[str] = None) -> str:
         """Build SIP REGISTER packet."""
         if not self._reg_call_id:
@@ -925,12 +986,12 @@ class CloudSipMediaSession:
             self._reg_tag = uuid.uuid4().hex[:8]
         lines = [
             f"REGISTER sip:{self._sip_domain} SIP/2.0",
-            f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-reg-{cseq}",
+            f"Via: SIP/2.0/{self._sip_transport} {self._local_ip}:5060;branch=z9hG4bK-reg-{cseq}",
             f"To: <sip:{self._sip_user}@{self._sip_domain}>",
             f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._reg_tag}",
             f"Call-ID: {self._reg_call_id}",
             f"CSeq: {cseq} REGISTER",
-            f"Contact: <sip:{self._sip_user}@{self._local_ip}:5060;transport=tls>",
+            f"Contact: <sip:{self._sip_user}@{self._local_ip}:5060;transport={self._sip_transport.lower()}>",
             "Expires: 3600",
             "Max-Forwards: 70",
             "User-Agent: AVE-Video44-HA",
@@ -946,47 +1007,59 @@ class CloudSipMediaSession:
         local_ip: str,
         audio_port: int,
         video_port: int,
-        srtp_audio_key: str,
-        srtp_video_key: str,
+        srtp_audio_key: Optional[str],
+        srtp_video_key: Optional[str],
         auth_header: Optional[str] = None,
         call_id: Optional[str] = None,
+        offer_srtp: bool = True,
     ) -> str:
-        """Build outbound SIP INVITE with 14 custom headers and SRTP SDP."""
+        """Build outbound SIP INVITE with 14 custom headers and SRTP or plain RTP SDP."""
         cid = call_id or self._call_id or f"inv-{self.device_id}-{uuid.uuid4().hex[:8]}@avev44"
         self._call_id = cid
         iot_call_id = f"{self.user_id}{int(time.time() * 1000)}"
-        sdp = (
-            "v=0\r\n"
-            f"o={self._sip_user} 1234 1234 IN IP4 {local_ip}\r\n"
-            "s=Talk\r\n"
-            f"c=IN IP4 {local_ip}\r\n"
-            "t=0 0\r\n"
-            f"m=audio {audio_port} RTP/AVP 8 0 101\r\n"
-            "a=rtpmap:8 PCMA/8000\r\n"
-            "a=rtpmap:0 PCMU/8000\r\n"
-            "a=rtpmap:101 telephone-event/8000\r\n"
-            "a=fmtp:101 0-15\r\n"
-            "a=sendrecv\r\n"
-            f"m=video {video_port} RTP/AVP 96\r\n"
-            "a=rtpmap:96 H264/90000\r\n"
-            "a=fmtp:96 profile-level-id=42801F\r\n"
-            "a=sendrecv\r\n"
-        )
-        # srtp_*_key are accepted for API compatibility but no longer offered:
-        # the AVE cloud/terminal rejects every RTP/SAVP offer with 488 and
-        # answers RTP/AVP (verified against a VI2F-PIT7WF, fw 1.4.7).
-        del srtp_audio_key, srtp_video_key
+        use_srtp = bool(offer_srtp and srtp_audio_key and srtp_video_key)
+        proto = "RTP/SAVP" if use_srtp else "RTP/AVP"
+        sdp_lines = [
+            "v=0",
+            f"o={self._sip_user} 1234 1234 IN IP4 {local_ip}",
+            "s=Talk",
+            f"c=IN IP4 {local_ip}",
+            "t=0 0",
+            f"m=audio {audio_port} {proto} 8 0 101",
+            "a=rtpmap:8 PCMA/8000",
+            "a=rtpmap:0 PCMU/8000",
+            "a=rtpmap:101 telephone-event/8000",
+            "a=fmtp:101 0-15",
+        ]
+        if use_srtp:
+            sdp_lines.extend([
+                f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{srtp_audio_key}",
+                f"a=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:{srtp_audio_key}",
+            ])
+        sdp_lines.extend([
+            "a=sendrecv",
+            f"m=video {video_port} {proto} 96",
+            "a=rtpmap:96 H264/90000",
+            "a=fmtp:96 profile-level-id=42801F",
+        ])
+        if use_srtp:
+            sdp_lines.extend([
+                f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{srtp_video_key}",
+                f"a=crypto:2 AES_CM_128_HMAC_SHA1_32 inline:{srtp_video_key}",
+            ])
+        sdp_lines.extend(["a=sendrecv", ""])
+        sdp = "\r\n".join(sdp_lines)
         sdp_bytes = sdp.encode("utf-8")
         from_tag = self._from_tag or uuid.uuid4().hex[:8]
         self._from_tag = from_tag
         lines = [
             f"INVITE {self.target_sip_uri} SIP/2.0",
-            f"Via: SIP/2.0/TLS {local_ip}:5060;branch=z9hG4bK-inv-{cseq}",
+            f"Via: SIP/2.0/{self._sip_transport} {local_ip}:5060;branch=z9hG4bK-inv-{cseq}",
             f"To: <{self.target_sip_uri}>",
             f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={from_tag}",
             f"Call-ID: {cid}",
             f"CSeq: {cseq} INVITE",
-            f"Contact: <sip:{self._sip_user}@{local_ip}:5060;transport=tls>",
+            f"Contact: <sip:{self._sip_user}@{local_ip}:5060;transport={self._sip_transport.lower()}>",
             f"targetDeviceNum: {self.target_device_num}",
             "type: 0",
             "callType: 0",
@@ -1192,9 +1265,12 @@ class CloudSipMediaSession:
                     if rtp_pkt is None:
                         continue
                 elif self._audio_proto == "RTP/AVP":
-                    if not self._is_trusted_udp_source(addr):
-                        continue
                     if _rtp_header_length(pkt) <= 0 or (pkt[1] & 0x7F) not in (0, 8):
+                        continue
+                    if not (
+                        self._is_trusted_udp_source(addr)
+                        or self._can_learn_cloud_rtp_relay(addr)
+                    ):
                         continue
                     rtp_pkt = pkt
                 else:
@@ -1210,9 +1286,11 @@ class CloudSipMediaSession:
                     addr
                     and isinstance(addr, tuple)
                     and len(addr) >= 2
-                    and addr[0] not in ("127.0.0.1", "0.0.0.0")
+                    and addr[0] not in ("127.0.0.1", "::1", "0.0.0.0")
                 ):
                     self._remote_ip, self._remote_audio_port = addr[0], addr[1]
+                    if self._audio_proto == "RTP/AVP":
+                        self._audio_relay_locked = True
 
                 hdr_len = _rtp_header_length(rtp_pkt)
                 if hdr_len < 12 or hdr_len > len(rtp_pkt):
@@ -1574,8 +1652,71 @@ class CloudSipMediaSession:
 
     _sip_watch_loop = _sip_rx_loop
 
+    async def _close_sip_writer(self) -> None:
+        """Close the SIP TCP/TLS stream writer if open."""
+        if self._writer:
+            try:
+                self._writer.close()
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+            self._writer = None
+        self._reader = None
+
+    async def _connect_sip_transport(self, use_tls: bool) -> bool:
+        """Open SIP TLS 8061 or TCP 5060; return False only to trigger TCP fallback."""
+        if use_tls:
+            ssl_ctx = await _async_cloud_sip_ssl_context()
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(
+                        self._sip_domain,
+                        CLOUD_SIP_TLS_PORT,
+                        ssl=ssl_ctx,
+                        server_hostname=self._sip_domain,
+                    ),
+                    timeout=4.0,
+                )
+                self._sip_transport = "TLS"
+            except ssl.SSLCertVerificationError as err:
+                _LOGGER.error(
+                    "SIP TLS certificate verification failed for %s: %s",
+                    self._sip_domain,
+                    err,
+                )
+                await self._close_sip_writer()
+                raise
+            except (OSError, asyncio.TimeoutError) as err:
+                await self._close_sip_writer()
+                self._rx_buf.clear()
+                _LOGGER.warning(
+                    "SIP TLS %s:%d unreachable (%s); falling back to unencrypted TCP 5060",
+                    self._sip_domain,
+                    CLOUD_SIP_TLS_PORT,
+                    err,
+                )
+                self._sip_transport = "TCP"
+                return False
+        else:
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_connection(self._sip_domain, 5060),
+                timeout=4.0,
+            )
+            self._sip_transport = "TCP"
+
+        peername = self._writer.get_extra_info("peername")
+        if (
+            isinstance(peername, (tuple, list))
+            and len(peername) >= 1
+            and isinstance(peername[0], str)
+        ):
+            self._sip_peer_ip = peername[0]
+        else:
+            self._sip_peer_ip = None
+        return True
+
     async def async_start(self) -> bool:
-        """Start SIP session over TCP, send REGISTER, INVITE, spin FFmpeg and UDP relay."""
+        """Start SIP session over TLS/TCP, send REGISTER, INVITE, spin FFmpeg and UDP relay."""
         # 1. OpenSIPS & 2-Wire Bus Cooldown
         elapsed = time.monotonic() - CloudSipMediaSession._last_session_stop_ts
         if 0 < elapsed < 3.0:
@@ -1623,19 +1764,16 @@ class CloudSipMediaSession:
                 self._ffmpeg_audio_port = s_ff_audio.getsockname()[1]
                 s_ff_audio.close()
 
-            # Connect and REGISTER with retry on timeout
+            # Connect (TLS 8061 -> TCP 5060 fallback on reachability errors) and REGISTER
             status_code = 0
+            use_tls = True
+            self._sip_transport = "TLS"
+            self._sip_peer_ip = None
             for reg_attempt in range(4):
                 try:
-                    self._reader, self._writer = await asyncio.wait_for(
-                        asyncio.open_connection(
-                            self._sip_domain,
-                            CLOUD_SIP_TLS_PORT,
-                            ssl=await _async_cloud_sip_ssl_context(),
-                            server_hostname=self._sip_domain,
-                        ),
-                        timeout=8.0,
-                    )
+                    if not await self._connect_sip_transport(use_tls):
+                        use_tls = False
+                        await self._connect_sip_transport(False)
                     # REGISTER
                     reg_pkt = self.build_register_packet(cseq=1)
                     self._writer.write(reg_pkt.encode("utf-8"))
@@ -1645,17 +1783,13 @@ class CloudSipMediaSession:
                     status_code = int(start_line.split()[1]) if len(start_line.split()) > 1 else 0
                     _LOGGER.debug("%s", self._format_sip_rx_debug("SIP REGISTER", start_line, headers))
                     break
+                except ssl.SSLCertVerificationError:
+                    await self.async_stop()
+                    return False
                 except asyncio.TimeoutError:
                     if reg_attempt < 3:
                         _LOGGER.warning("Timeout waiting for initial REGISTER response, retrying in 3.0s...")
-                        if self._writer:
-                            try:
-                                self._writer.close()
-                                await self._writer.wait_closed()
-                            except Exception:
-                                pass
-                            self._writer = None
-                        self._reader = None
+                        await self._close_sip_writer()
                         self._rx_buf.clear()
                         await asyncio.sleep(3.0)
                     else:
@@ -1687,10 +1821,18 @@ class CloudSipMediaSession:
                 await self.async_stop()
                 return False
 
-            # INVITE
-            srtp_audio_key = base64.b64encode(os.urandom(30)).decode("ascii")
-            self._srtp_tx_audio_key = base64.b64decode(srtp_audio_key)
-            srtp_video_key = base64.b64encode(os.urandom(30)).decode("ascii")
+            # INVITE (offer SRTP first unless prefer_plain_rtp is set)
+            offer_srtp = not self.prefer_plain_rtp
+            retried_488 = False
+            if offer_srtp:
+                srtp_audio_key: Optional[str] = base64.b64encode(os.urandom(30)).decode("ascii")
+                self._srtp_tx_audio_key = base64.b64decode(srtp_audio_key)
+                srtp_video_key: Optional[str] = base64.b64encode(os.urandom(30)).decode("ascii")
+            else:
+                srtp_audio_key = None
+                self._srtp_tx_audio_key = None
+                srtp_video_key = None
+
             cseq_inv = 1
             inv_pkt = self.build_invite_packet(
                 cseq=cseq_inv,
@@ -1699,6 +1841,7 @@ class CloudSipMediaSession:
                 video_port=video_port,
                 srtp_audio_key=srtp_audio_key,
                 srtp_video_key=srtp_video_key,
+                offer_srtp=offer_srtp,
             )
             self._writer.write(inv_pkt.encode("utf-8"))
             await self._writer.drain()
@@ -1709,14 +1852,11 @@ class CloudSipMediaSession:
 
             auth_val = None
             if status_code in (401, 407):
-                ack_pkt = (
-                    f"ACK {self.target_sip_uri} SIP/2.0\r\n"
-                    f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-inv-{cseq_inv}\r\n"
-                    f"To: <{self.target_sip_uri}>\r\n"
-                    f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}\r\n"
-                    f"Call-ID: {self._call_id}\r\n"
-                    f"CSeq: {cseq_inv} ACK\r\n"
-                    "Content-Length: 0\r\n\r\n"
+                ack_pkt = self._build_sip_ack(
+                    self.target_sip_uri,
+                    cseq_inv,
+                    headers.get("to", f"<{self.target_sip_uri}>"),
+                    branch_prefix="inv",
                 )
                 self._writer.write(ack_pkt.encode("utf-8"))
                 await self._writer.drain()
@@ -1742,6 +1882,7 @@ class CloudSipMediaSession:
                     srtp_audio_key=srtp_audio_key,
                     srtp_video_key=srtp_video_key,
                     auth_header=auth_val,
+                    offer_srtp=offer_srtp,
                 )
                 self._writer.write(inv_auth_pkt.encode("utf-8"))
                 await self._writer.drain()
@@ -1766,6 +1907,7 @@ class CloudSipMediaSession:
                         srtp_audio_key=srtp_audio_key,
                         srtp_video_key=srtp_video_key,
                         auth_header=auth_val,
+                        offer_srtp=offer_srtp,
                     )
                     self._writer.write(inv_auth_pkt.encode("utf-8"))
                     await self._writer.drain()
@@ -1773,14 +1915,11 @@ class CloudSipMediaSession:
                     status_code = 0
                     continue
                 elif status_code in (401, 407):
-                    ack_pkt = (
-                        f"ACK {self.target_sip_uri} SIP/2.0\r\n"
-                        f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-inv-{cseq_inv}\r\n"
-                        f"To: <{self.target_sip_uri}>\r\n"
-                        f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}\r\n"
-                        f"Call-ID: {self._call_id}\r\n"
-                        f"CSeq: {cseq_inv} ACK\r\n"
-                        "Content-Length: 0\r\n\r\n"
+                    ack_pkt = self._build_sip_ack(
+                        self.target_sip_uri,
+                        cseq_inv,
+                        headers.get("to", f"<{self.target_sip_uri}>"),
+                        branch_prefix="inv",
                     )
                     self._writer.write(ack_pkt.encode("utf-8"))
                     await self._writer.drain()
@@ -1805,8 +1944,39 @@ class CloudSipMediaSession:
                         srtp_audio_key=srtp_audio_key,
                         srtp_video_key=srtp_video_key,
                         auth_header=auth_val,
+                        offer_srtp=offer_srtp,
                     )
                     self._writer.write(inv_auth_pkt.encode("utf-8"))
+                    await self._writer.drain()
+                    last_invite_send_ts = time.monotonic()
+                    status_code = 0
+                    continue
+                elif status_code == 488 and offer_srtp and not retried_488:
+                    retried_488 = True
+                    offer_srtp = False
+                    srtp_audio_key = None
+                    srtp_video_key = None
+                    self._srtp_tx_audio_key = None
+                    ack_pkt = self._build_sip_ack(
+                        self.target_sip_uri,
+                        cseq_inv,
+                        headers.get("to", f"<{self.target_sip_uri}>"),
+                        branch_prefix="inv",
+                    )
+                    self._writer.write(ack_pkt.encode("utf-8"))
+                    await self._writer.drain()
+                    cseq_inv += 1
+                    inv_plain_pkt = self.build_invite_packet(
+                        cseq=cseq_inv,
+                        local_ip=self._local_ip,
+                        audio_port=audio_port,
+                        video_port=video_port,
+                        srtp_audio_key=None,
+                        srtp_video_key=None,
+                        auth_header=auth_val,
+                        offer_srtp=False,
+                    )
+                    self._writer.write(inv_plain_pkt.encode("utf-8"))
                     await self._writer.drain()
                     last_invite_send_ts = time.monotonic()
                     status_code = 0
@@ -1827,6 +1997,7 @@ class CloudSipMediaSession:
                         srtp_audio_key=srtp_audio_key,
                         srtp_video_key=srtp_video_key,
                         auth_header=auth_val,
+                        offer_srtp=offer_srtp,
                     )
                     self._writer.write(inv_auth_pkt.encode("utf-8"))
                     await self._writer.drain()
@@ -1869,24 +2040,22 @@ class CloudSipMediaSession:
                     route_lines.append(f"Route: {e}")
             self._route_headers = route_lines
 
-            ack_200 = [
-                f"ACK {self._contact_uri} SIP/2.0",
-                f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-ack-{cseq_inv}",
-                f"To: {to_header}",
-                f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}",
-                f"Call-ID: {self._call_id}",
-                f"CSeq: {cseq_inv} ACK",
-            ]
-            ack_200.extend(self._route_headers)
-            ack_200.extend(["Content-Length: 0", "", ""])
-            self._writer.write("\r\n".join(ack_200).encode("utf-8"))
+            ack_200 = self._build_sip_ack(
+                self._contact_uri,
+                cseq_inv,
+                to_header,
+                branch_prefix="ack",
+                route_headers=self._route_headers,
+            )
+            self._writer.write(ack_200.encode("utf-8"))
             await self._writer.drain()
 
+            self._cloud_session_started = True
             self._last_rtp_ts = time.monotonic()
             self._sip_connected_event.set()
 
             parsed_sdp = self.parse_200_ok_sdp(body)
-            remote_ip = parsed_sdp["remote_ip"] or self._sip_domain
+            remote_ip = parsed_sdp["remote_ip"] or self._sip_peer_ip or self._sip_domain
             remote_video_port = parsed_sdp["remote_video_port"]
             remote_audio_port = parsed_sdp["remote_audio_port"]
             self._remote_ip = remote_ip
@@ -1894,6 +2063,10 @@ class CloudSipMediaSession:
             pt_str = parsed_sdp.get("audio_payload_type") or "8"
             self._audio_payload_type = int(pt_str) if str(pt_str).isdigit() else 8
             self._audio_proto = parsed_sdp.get("audio_proto", "RTP/SAVP")
+            self.negotiated_plain_rtp = (
+                self._audio_proto == "RTP/AVP"
+                or parsed_sdp.get("video_proto") == "RTP/AVP"
+            )
             callee_audio_key = parsed_sdp.get("callee_audio_key")
             callee_audio_suite = parsed_sdp.get("callee_audio_suite") or "AES_CM_128_HMAC_SHA1_80"
             self._srtp_rx_tag_len = 4 if "32" in callee_audio_suite else 10
@@ -1925,6 +2098,7 @@ class CloudSipMediaSession:
                 crypto_suite=parsed_sdp["crypto_suite"],
                 crypto_key=parsed_sdp["crypto_key"],
                 video_fmtp=parsed_sdp["video_fmtp"],
+                video_proto=parsed_sdp["video_proto"],
             )
             await self._async_write_sdp_file(self._sdp_path, sdp_content)
 
@@ -1993,10 +2167,8 @@ class CloudSipMediaSession:
     async def async_stop(self) -> None:
         """Terminate SIP session, stop FFmpeg and relay tasks, remove temp SDP."""
         had_opened = bool(self.is_active or self._writer or self._ffmpeg_proc or self._stall_thread)
-        if not had_opened:
-            return
         self.is_active = False
-        if self.end_reason is None:
+        if had_opened and self.end_reason is None:
             self.end_reason = "user"
 
         if self._stall_stop_event:
@@ -2010,7 +2182,7 @@ class CloudSipMediaSession:
             try:
                 bye_lines = [
                     f"BYE {self._contact_uri} SIP/2.0",
-                    f"Via: SIP/2.0/TLS {self._local_ip}:5060;branch=z9hG4bK-bye-{uuid.uuid4().hex[:6]}",
+                    f"Via: SIP/2.0/{self._sip_transport} {self._local_ip}:5060;branch=z9hG4bK-bye-{uuid.uuid4().hex[:6]}",
                     f"To: <{self.target_sip_uri}>",
                     f"From: <sip:{self._sip_user}@{self._sip_domain}>;tag={self._from_tag}",
                     f"Call-ID: {self._call_id}",
@@ -2092,17 +2264,18 @@ class CloudSipMediaSession:
 
         self._rx_buf.clear()
         self._tx_audio_queue.clear()
+        self._audio_relay_locked = False
+        self._cloud_session_started = False
         self._reg_call_id = None
         self._reg_tag = None
 
         if had_opened:
             CloudSipMediaSession._last_session_stop_ts = time.monotonic()
-
-        if self.on_terminated:
-            try:
-                self.on_terminated()
-            except Exception:
-                pass
+            if self.on_terminated:
+                try:
+                    self.on_terminated()
+                except Exception:
+                    pass
 
     stop = async_stop
     start = async_start
