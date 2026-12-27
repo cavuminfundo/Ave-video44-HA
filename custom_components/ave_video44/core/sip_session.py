@@ -539,6 +539,11 @@ class CloudSipMediaSession:
         self._rx_pcm16_callbacks: Set[Callable[[bytes], None]] = set()
         self._audio_rx_pkts: int = 0
         self._audio_rx_bytes: int = 0
+        self._audio_rx_decoded_pkts: int = 0
+        self._audio_rx_drop_decrypt: int = 0
+        self._audio_rx_drop_untrusted: int = 0
+        self._audio_rx_drop_pt: int = 0
+        self._audio_rx_last_drop_pt: int = -1
         self._audio_rx_last_log_ts: float = 0.0
         self._audio_rx_rms_samples: List[float] = []
         self._remote_ip: Optional[str] = None
@@ -1255,6 +1260,7 @@ class CloudSipMediaSession:
 
                 if self._audio_proto == "RTP/SAVP":
                     if not self._srtp_rx_audio_key:
+                        self._audio_rx_drop_decrypt += 1
                         continue
                     rtp_pkt = self._decrypt_srtp_packet(
                         pkt,
@@ -1263,14 +1269,21 @@ class CloudSipMediaSession:
                         tag_len=self._srtp_rx_tag_len,
                     )
                     if rtp_pkt is None:
+                        self._audio_rx_drop_decrypt += 1
                         continue
                 elif self._audio_proto == "RTP/AVP":
-                    if _rtp_header_length(pkt) <= 0 or (pkt[1] & 0x7F) not in (0, 8):
+                    if _rtp_header_length(pkt) <= 0:
+                        continue
+                    pkt_pt = pkt[1] & 0x7F
+                    if pkt_pt not in (0, 8):
+                        self._audio_rx_drop_pt += 1
+                        self._audio_rx_last_drop_pt = pkt_pt
                         continue
                     if not (
                         self._is_trusted_udp_source(addr)
                         or self._can_learn_cloud_rtp_relay(addr)
                     ):
+                        self._audio_rx_drop_untrusted += 1
                         continue
                     rtp_pkt = pkt
                 else:
@@ -1315,9 +1328,13 @@ class CloudSipMediaSession:
                 pt = rtp_pkt[1] & 0x7F
                 if pt == 8:
                     pcm16_chunk = alaw_to_pcm16(payload)
+                    self._audio_rx_decoded_pkts += 1
                 elif pt == 0:
                     pcm16_chunk = ulaw_to_pcm16(payload)
+                    self._audio_rx_decoded_pkts += 1
                 else:
+                    self._audio_rx_drop_pt += 1
+                    self._audio_rx_last_drop_pt = pt
                     continue
 
                 self._rx_pcm16_buf.extend(pcm16_chunk)
@@ -1575,6 +1592,15 @@ class CloudSipMediaSession:
                 _LOGGER.debug("video src frames=%d src_fps=%.1f", video_src_frames, src_fps)
                 _LOGGER.debug("video max_pkt_gap_ms=%.0f", max_pkt_gap_ms)
                 _LOGGER.debug("audio rx pkts=%d", self._audio_rx_pkts)
+                _LOGGER.debug(
+                    "audio rx detail proto=%s decoded=%d drop_decrypt=%d drop_untrusted=%d drop_pt=%d last_drop_pt=%d",
+                    self._audio_proto,
+                    self._audio_rx_decoded_pkts,
+                    self._audio_rx_drop_decrypt,
+                    self._audio_rx_drop_untrusted,
+                    self._audio_rx_drop_pt,
+                    self._audio_rx_last_drop_pt,
+                )
                 last_stats_log = now
                 last_src_frames = video_src_frames
                 max_pkt_gap_ms = 0.0

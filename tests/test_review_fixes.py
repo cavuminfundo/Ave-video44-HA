@@ -856,3 +856,56 @@ async def test_camera_mjpeg_renewal_loop_aborts_if_user_hangup_set_during_retry(
 
     assert isinstance(resp, _FakeStreamResponse)
     assert mock_coordinator.async_wake_camera.await_count == 1
+
+
+def test_cloud_sip_audio_rx_drop_diagnostic_counters():
+    """CloudSipMediaSession tracks decrypt failures, unsupported payload types, and decoded PCMA packets."""
+    import os
+    import struct
+    from custom_components.ave_video44.core.sip_session import CloudSipMediaSession, _encrypt_srtp_packet
+
+    key = os.urandom(30)
+    sess = CloudSipMediaSession(
+        device_id="9991",
+        sip_username="sip:u@eu.open-sips.gvs-icloud.com",
+        sip_password="pw",
+        target_sip_uri="sip:t@eu.open-sips.gvs-icloud.com",
+    )
+    sess._audio_proto = "RTP/SAVP"
+    sess._srtp_rx_audio_key = key
+    sess._srtp_rx_tag_len = 10
+    sess._remote_ip = "198.51.100.10"
+    sess._remote_audio_port = 12000
+
+    # (a) Undecryptable SRTP packet (wrong key)
+    bad_hdr = struct.pack("!BBHII", 0x80, 8, 1, 160, 0x11111111)
+    bad_srtp = _encrypt_srtp_packet(bad_hdr + b"\xd5" * 160, os.urandom(30), tag_len=10)
+    # (b) Valid SRTP Comfort Noise packet (PT=13)
+    cn_hdr = struct.pack("!BBHII", 0x80, 13, 2, 320, 0x11111111)
+    cn_srtp = _encrypt_srtp_packet(cn_hdr + b"\x7f\x00", key, tag_len=10)
+    # (c) Valid SRTP PCMA packet (PT=8)
+    pcma_hdr = struct.pack("!BBHII", 0x80, 8, 3, 480, 0x11111111)
+    pcma_srtp = _encrypt_srtp_packet(pcma_hdr + b"\xd5" * 160, key, tag_len=10)
+
+    pkts = [
+        (bad_srtp, ("198.51.100.10", 12000)),
+        (cn_srtp, ("198.51.100.10", 12000)),
+        (pcma_srtp, ("198.51.100.10", 12000)),
+    ]
+
+    def _fake_recvfrom(_bufsize):
+        if pkts:
+            return pkts.pop(0)
+        raise BlockingIOError()
+
+    mock_sock = MagicMock()
+    mock_sock.recvfrom = _fake_recvfrom
+    sess._audio_sock = mock_sock
+
+    sess._process_inbound_audio_socket()
+
+    assert sess._audio_rx_drop_decrypt == 1
+    assert sess._audio_rx_drop_pt == 1
+    assert sess._audio_rx_last_drop_pt == 13
+    assert sess._audio_rx_decoded_pkts == 1
+    assert sess._audio_rx_drop_untrusted == 0

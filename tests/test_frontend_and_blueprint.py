@@ -1079,3 +1079,363 @@ function makeHass(callState, calls) {{
             start_new_session=True,
         )
         assert proc.returncode == 0, f"Node background/passive isolation harness failed: {proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Test Suite 11: Render Rebind, Pending Action Guard & Single-Open MJPEG
+# ---------------------------------------------------------------------------
+
+
+def test_card_render_rebind_pending_action_and_stream_stability():
+    """Verify _renderBase rebinds img handlers, _pendingAction blocks idle reset, and MJPEG avoids abort churn."""
+    content = CARD_PATH.read_text(encoding="utf-8")
+    assert "?." not in content, "Optional chaining '?.' forbidden in ave-video44-card.js"
+    assert "??" not in content, "Nullish coalescing '??' forbidden in ave-video44-card.js"
+
+    ctor_body = _extract_js_method(content, "constructor")
+    render_body = _extract_js_method(content, "_renderBase")
+    hass_body = _extract_js_method(content, "hass")
+    start_poll_body = _extract_js_method(content, "_startFramePolling")
+    update_view_body = _extract_js_method(content, "_updateView")
+    monitor_body = _extract_js_method(content, "_monitor")
+    answer_body = _extract_js_method(content, "_answer")
+    toggle_mute_body = _extract_js_method(content, "_toggleMute")
+    call_intercom_body = _extract_js_method(content, "_callIntercom")
+    sub_audio_body = _extract_js_method(content, "_subscribeAudioRx")
+    cleanup_body = _extract_js_method(content, "_cleanupCall")
+
+    assert "this._pendingAction = false;" in ctor_body
+    assert "this._pendingAction = false;" in cleanup_body
+    assert "this._streamImgBound = false;" in render_body
+    assert "cameraStreamImg._aveStreamBound" in update_view_body
+    assert "this._imgRetryCount < 20" in update_view_body
+    assert "Math.min(2000, 500 + this._imgRetryCount * 250)" in update_view_body
+    assert "this._startFramePolling(false);" in monitor_body
+    assert "cameraStreamImg.src = `${base}&t=${Date.now()}`" not in monitor_body
+    assert "this._subscribeAudioRx();" in toggle_mute_body.split("this._startAudioTx()")[0]
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_harness = f"""
+const assert = require("assert");
+global.document = {{
+  hidden: false,
+  createElement() {{ return {{ value: "", textContent: "", appendChild() {{}} }}; }},
+}};
+let scheduledTimers = [];
+global.setTimeout = (fn, ms) => {{
+  const id = scheduledTimers.length + 1;
+  scheduledTimers.push({{ id, fn, ms, cleared: false }});
+  return id;
+}};
+global.clearTimeout = (id) => {{
+  for (const t of scheduledTimers) {{
+    if (t.id === id) t.cleared = true;
+  }}
+}};
+
+function makeClassList(initial) {{
+  const s = new Set(initial || []);
+  return {{
+    add(c) {{ s.add(c); }},
+    remove(c) {{ s.delete(c); }},
+    contains(c) {{ return s.has(c); }},
+  }};
+}}
+
+function makeImg() {{
+  return {{
+    _src: null,
+    srcWrites: [],
+    style: {{ opacity: "" }},
+    complete: false,
+    naturalWidth: 0,
+    onload: null,
+    onerror: null,
+    _aveStreamBound: false,
+    classList: makeClassList(["hidden"]),
+    get src() {{ return this._src; }},
+    set src(v) {{ this._src = v; this.srcWrites.push(v); }},
+    getAttribute(k) {{ return k === "src" ? this._src : null; }},
+    removeAttribute(k) {{ if (k === "src") this._src = null; }},
+  }};
+}}
+
+function makeEl(cls) {{
+  return {{
+    textContent: "",
+    disabled: false,
+    className: "",
+    value: "1 (Citofono)",
+    style: {{}},
+    classList: makeClassList(cls),
+    setAttribute() {{}},
+    getAttribute() {{ return null; }},
+    removeAttribute() {{}},
+    addEventListener() {{}},
+    appendChild() {{}},
+  }};
+}}
+
+function makeHarness() {{
+  const elements = {{
+    cameraStreamImg: makeImg(),
+    videoPlaceholder: makeEl([]),
+    inCallControls: makeEl(["hidden"]),
+    idleControls: makeEl([]),
+    mainContainer: makeEl([]),
+    placeholderText: makeEl([]),
+    liveVideo: makeEl(["hidden"]),
+    intercomSelect: makeEl([]),
+    btnCallIntercom: makeEl([]),
+    callIntercomIcon: makeEl([]),
+    callIntercomLabel: makeEl([]),
+    btnAnswer: makeEl(["hidden"]),
+    btnHangup: makeEl(["hidden"]),
+    hangupLabel: makeEl([]),
+    btnMute: makeEl([]),
+    muteIcon: makeEl([]),
+    muteLabel: makeEl([]),
+    btnUnlockInCall: makeEl([]),
+    btnUnlockDrivewayInCall: makeEl([]),
+    btnMonitor: makeEl([]),
+    btnUnlockPedestrian: makeEl([]),
+    btnUnlockDriveway: makeEl([]),
+  }};
+  const calls = {{
+    cleanup: 0,
+    startTx: 0,
+    subRx: 0,
+    unsub: 0,
+    ensureAudio: 0,
+  }};
+  let resolveWake = null;
+  let resolveCall = null;
+  let resolveSub = null;
+  const shadow = {{
+    _innerHTML: "",
+    get innerHTML() {{ return this._innerHTML; }},
+    set innerHTML(v) {{
+      this._innerHTML = v;
+      elements.cameraStreamImg = makeImg();
+      elements.videoPlaceholder = makeEl([]);
+    }},
+    getElementById(id) {{ return elements[id] || null; }},
+  }};
+  const card = {{
+    shadowRoot: shadow,
+    _config: {{
+      title: "Videocitofono",
+      device_id: "dev1",
+      entity: "camera.unita_interna",
+      call_state_sensor: "sensor.stato_chiamata",
+      wake_camera_button: "button.wake",
+    }},
+    _hass: {{
+      states: {{
+        "camera.unita_interna": {{ state: "idle", attributes: {{ access_token: "tok1" }} }},
+        "sensor.stato_chiamata": {{ state: "idle" }},
+        "button.wake": {{ state: "unknown" }},
+      }},
+      callService(domain, service) {{
+        if (domain === "button" && service === "press") {{
+          return new Promise((res) => {{ resolveWake = res; }});
+        }}
+        if (domain === "ave_video44" && service === "call_intercom") {{
+          return new Promise((res) => {{ resolveCall = res; }});
+        }}
+        return Promise.resolve();
+      }},
+      connection: {{
+        sendMessagePromise() {{ return Promise.resolve(); }},
+        subscribeMessage() {{
+          calls.subRx += 1;
+          return new Promise((res) => {{ resolveSub = res; }});
+        }},
+      }},
+    }},
+    _inCall: false,
+    _callState: "idle",
+    _pendingAction: false,
+    _localAudioInitiated: false,
+    _isMuted: false,
+    _mediaStream: null,
+    _audioCtx: null,
+    _audioSubUnsubscribe: null,
+    _audioSubscribing: false,
+    _audioResuming: false,
+    _lastStateSignature: "",
+    _streamImgBound: false,
+    _streamCallState: null,
+    _imgRetryTimer: null,
+    _imgRetryCount: 0,
+    _autoResolveEntities() {{}},
+    _updateDynamicContent() {{}},
+    _checkAutoAnswer() {{}},
+    _setupListeners() {{}},
+    _showError() {{}},
+    _showFeedback() {{}},
+    _ensureAudioContext() {{ calls.ensureAudio += 1; }},
+    _setCallState(s) {{
+      this._callState = s;
+      this._inCall = (s === "ringing" || s === "talking" || s === "monitoring");
+      this._updateView();
+    }},
+    _stopFramePolling() {{
+      if (this._imgRetryTimer) {{ clearTimeout(this._imgRetryTimer); this._imgRetryTimer = null; }}
+      this._imgRetryCount = 0;
+      this._streamCallState = null;
+      const img = this.shadowRoot.getElementById("cameraStreamImg");
+      if (img) {{ img.classList.add("hidden"); img.removeAttribute("src"); }}
+    }},
+    _cleanupCall() {{
+      calls.cleanup += 1;
+      this._stopFramePolling();
+      this._inCall = false;
+      this._pendingAction = false;
+      this._localAudioInitiated = false;
+      this._callState = "idle";
+    }},
+    _startAudioTx() {{
+      calls.startTx += 1;
+      this._mediaStream = {{}};
+      return Promise.resolve();
+    }},
+    _renderBase() {{{render_body}}},
+    _startFramePolling(forceRestart = false) {{{start_poll_body}}},
+    _updateView() {{{update_view_body}}},
+    async _monitor() {{{monitor_body}}},
+    async _answer() {{{answer_body}}},
+    async _toggleMute() {{{toggle_mute_body}}},
+    async _callIntercom() {{{call_intercom_body}}},
+    async _subscribeAudioRx() {{{sub_audio_body}}},
+  }};
+  Object.defineProperty(card, "hass", {{
+    set(hass) {{{hass_body}}},
+    get() {{ return this._hass; }},
+  }});
+  return {{
+    card,
+    elements,
+    calls,
+    getResolveWake: () => resolveWake,
+    getResolveCall: () => resolveCall,
+    getResolveSub: () => resolveSub,
+  }};
+}}
+
+(async () => {{
+  // 1. _renderBase() clears retry timer & resets _streamImgBound; _updateView() rebinds and reveals complete img.
+  const h1 = makeHarness();
+  h1.card._callState = "monitoring";
+  h1.card._inCall = true;
+  h1.card._updateView();
+  assert.strictEqual(h1.card._streamImgBound, true);
+  assert.strictEqual(h1.elements.cameraStreamImg._aveStreamBound, true);
+  const oldImg = h1.elements.cameraStreamImg;
+  h1.card._imgRetryTimer = setTimeout(() => {{}}, 500);
+  const oldTimerId = h1.card._imgRetryTimer;
+  h1.card._renderBase();
+  assert.strictEqual(h1.card._streamImgBound, false);
+  assert.strictEqual(scheduledTimers.find((t) => t.id === oldTimerId).cleared, true);
+  assert.notStrictEqual(h1.elements.cameraStreamImg, oldImg);
+  h1.elements.cameraStreamImg.complete = true;
+  h1.elements.cameraStreamImg.naturalWidth = 640;
+  h1.card._updateView();
+  assert.strictEqual(typeof h1.elements.cameraStreamImg.onload, "function");
+  assert.strictEqual(typeof h1.elements.cameraStreamImg.onerror, "function");
+  assert.strictEqual(h1.elements.cameraStreamImg.classList.contains("hidden"), false);
+  assert.strictEqual(h1.elements.cameraStreamImg.style.opacity, "1");
+  assert.strictEqual(h1.elements.videoPlaceholder.classList.contains("hidden"), true);
+
+  // 2. Mid-dial _pendingAction blocks set hass() idle reset during _monitor() and _callIntercom().
+  const h2 = makeHarness();
+  const monPromise = h2.card._monitor();
+  assert.strictEqual(h2.card._callState, "loading");
+  assert.strictEqual(h2.card._pendingAction, true);
+  h2.card.hass = h2.card._hass;
+  assert.strictEqual(h2.card._callState, "loading");
+  assert.strictEqual(h2.calls.cleanup, 0);
+  h2.getResolveWake()();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.strictEqual(h2.card._callState, "monitoring");
+  assert.strictEqual(h2.card._pendingAction, false);
+  h2.getResolveSub()(() => {{}});
+  await monPromise;
+  // _monitor must open camera_proxy_stream only once (no duplicate abort overwrite).
+  assert.strictEqual(h2.elements.cameraStreamImg.srcWrites.length, 1);
+
+  const h3 = makeHarness();
+  const callPromise = h3.card._callIntercom();
+  assert.strictEqual(h3.card._callState, "talking");
+  assert.strictEqual(h3.card._pendingAction, true);
+  h3.card.hass = h3.card._hass;
+  assert.strictEqual(h3.card._callState, "talking");
+  assert.strictEqual(h3.calls.cleanup, 0);
+  h3.getResolveCall()();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.strictEqual(h3.card._pendingAction, false);
+  h3.getResolveSub()(() => {{}});
+  await callPromise;
+
+  // 3. _startFramePolling(false) keeps identical src, refreshes when token changes.
+  const h4 = makeHarness();
+  h4.card._callState = "monitoring";
+  h4.card._inCall = true;
+  h4.card._startFramePolling(false);
+  assert.strictEqual(h4.elements.cameraStreamImg.srcWrites.length, 1);
+  h4.card._startFramePolling(false);
+  assert.strictEqual(h4.elements.cameraStreamImg.srcWrites.length, 1);
+  h4.card._hass.states["camera.unita_interna"].attributes.access_token = "tok2";
+  h4.card._startFramePolling(false);
+  assert.strictEqual(h4.elements.cameraStreamImg.srcWrites.length, 2);
+  assert.ok(h4.elements.cameraStreamImg.src.indexOf("token=tok2") !== -1);
+  assert.ok(h4.elements.cameraStreamImg.src.indexOf("&t=") !== -1);
+
+  // 4. _toggleMute() in monitoring without _mediaStream subscribes audio RX as well as TX.
+  const h5 = makeHarness();
+  h5.card._callState = "monitoring";
+  h5.card._inCall = true;
+  h5.card._mediaStream = null;
+  const togglePromise = h5.card._toggleMute();
+  await Promise.resolve();
+  assert.strictEqual(h5.calls.subRx, 1);
+  assert.strictEqual(h5.calls.startTx, 1);
+  h5.getResolveSub()(() => {{}});
+  await togglePromise;
+
+  // 5. _subscribeAudioRx() immediately unsubscribes if hidden changes while awaiting subscribeMessage.
+  const h6 = makeHarness();
+  h6.card._localAudioInitiated = true;
+  const subPromise1 = h6.card._subscribeAudioRx();
+  global.document.hidden = true;
+  h6.getResolveSub()(() => {{ h6.calls.unsub += 1; }});
+  await subPromise1;
+  assert.strictEqual(h6.calls.unsub, 1);
+  assert.strictEqual(h6.card._audioSubUnsubscribe, null);
+
+  // Also unsubscribes if _localAudioInitiated becomes false while awaiting.
+  global.document.hidden = false;
+  h6.card._localAudioInitiated = true;
+  const subPromise2 = h6.card._subscribeAudioRx();
+  h6.card._localAudioInitiated = false;
+  h6.getResolveSub()(() => {{ h6.calls.unsub += 1; }});
+  await subPromise2;
+  assert.strictEqual(h6.calls.unsub, 2);
+  assert.strictEqual(h6.card._audioSubUnsubscribe, null);
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", js_harness],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+            start_new_session=True,
+        )
+        assert proc.returncode == 0, f"Node render/pending/stream harness failed: {proc.stderr}"

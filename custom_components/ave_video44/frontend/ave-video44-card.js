@@ -20,6 +20,7 @@ class AveVideo44Card extends HTMLElement {
     this._audioSubUnsubscribe = null;
     this._lastStateSignature = "";
     this._autoAnswerChecked = false;
+    this._pendingAction = false;
     this._localAudioInitiated = false;
     this._boundKeyDown = this._handleKeyDown.bind(this);
     this._boundVisibilityChange = this._handleVisibilityChange.bind(this);
@@ -277,7 +278,7 @@ class AveVideo44Card extends HTMLElement {
         }
         this._setCallState("monitoring");
       }
-    } else if (this._callState !== "idle" && (callSensorState === "idle" || (!callSensorState && doorbellState === "off" && this._callState !== "monitoring"))) {
+    } else if (!this._pendingAction && this._callState !== "loading" && this._callState !== "idle" && (callSensorState === "idle" || (!callSensorState && doorbellState === "off" && this._callState !== "monitoring"))) {
       if (this._inCall) {
         this._cleanupCall();
       }
@@ -309,6 +310,11 @@ class AveVideo44Card extends HTMLElement {
   }
 
   _renderBase() {
+    if (this._imgRetryTimer) {
+      clearTimeout(this._imgRetryTimer);
+      this._imgRetryTimer = null;
+    }
+    this._streamImgBound = false;
     const shadow = this.shadowRoot;
     shadow.innerHTML = `
       <style>
@@ -808,11 +814,12 @@ class AveVideo44Card extends HTMLElement {
 
     const currentSrc = cameraStreamImg.getAttribute("src");
     const stateChanged = Boolean(this._streamCallState && this._streamCallState !== this._callState);
+    const tokenChanged = Boolean(currentSrc && currentSrc.indexOf(baseUrl) !== 0);
 
     if (!currentSrc) {
       this._streamCallState = this._callState;
       cameraStreamImg.src = baseUrl;
-    } else if (forceRestart || stateChanged) {
+    } else if (forceRestart || stateChanged || tokenChanged) {
       this._streamCallState = this._callState;
       cameraStreamImg.src = baseUrl + "&t=" + Date.now();
     }
@@ -835,7 +842,8 @@ class AveVideo44Card extends HTMLElement {
     const cameraEntity = this._config.entity || this._config.camera_entity;
     const isVideoActive = Boolean(this._callState === "monitoring" || this._callState === "talking" || this._callState === "ringing");
     if (isVideoActive && cameraEntity && this._hass && this._hass.states[cameraEntity]) {
-      if (cameraStreamImg && !this._streamImgBound) {
+      if (cameraStreamImg && (!this._streamImgBound || !cameraStreamImg._aveStreamBound)) {
+        cameraStreamImg._aveStreamBound = true;
         this._streamImgBound = true;
         this._imgRetryCount = 0;
         cameraStreamImg.onload = () => {
@@ -847,19 +855,27 @@ class AveVideo44Card extends HTMLElement {
           }
         };
         cameraStreamImg.onerror = () => {
-          if (this._inCall && this._imgRetryCount < 8) {
+          if (this._inCall && this._imgRetryCount < 20) {
             this._imgRetryCount++;
+            const retryDelay = Math.min(2000, 500 + this._imgRetryCount * 250);
             if (this._imgRetryTimer) {
               clearTimeout(this._imgRetryTimer);
             }
             this._imgRetryTimer = setTimeout(() => {
               this._imgRetryTimer = null;
               this._startFramePolling(true);
-            }, 500);
+            }, retryDelay);
           }
         };
       }
       this._startFramePolling();
+      if (cameraStreamImg && cameraStreamImg.complete && cameraStreamImg.naturalWidth > 0) {
+        cameraStreamImg.classList.remove("hidden");
+        cameraStreamImg.style.opacity = "1";
+        if (videoPlaceholder) {
+          videoPlaceholder.classList.add("hidden");
+        }
+      }
       if (liveVideo) {
         if (!liveVideo.srcObject && !liveVideo.getAttribute("src")) {
           liveVideo.classList.add("hidden");
@@ -975,7 +991,9 @@ class AveVideo44Card extends HTMLElement {
   }
 
   async _monitor() {
+    if (this._pendingAction || this._callState === "loading") return;
     this._ensureAudioContext();
+    this._pendingAction = true;
     this._localAudioInitiated = true;
     this._setCallState("loading");
     const shadow = this.shadowRoot;
@@ -997,16 +1015,12 @@ class AveVideo44Card extends HTMLElement {
           });
         }
       }
+      this._pendingAction = false;
       this._setCallState("monitoring");
       await this._subscribeAudioRx();
-      const cameraStreamImg = shadow ? shadow.getElementById("cameraStreamImg") : null;
-      if (cameraStreamImg && cameraStreamImg.src) {
-        const base = cameraStreamImg.src.split("&t=")[0];
-        if (base) {
-          cameraStreamImg.src = `${base}&t=${Date.now()}`;
-        }
-      }
+      this._startFramePolling(false);
     } catch (err) {
+      this._pendingAction = false;
       this._localAudioInitiated = false;
       const errMsg = (err && err.message) ? err.message : String(err);
       this._showError(`Attivazione telecamera non riuscita: ${errMsg}`);
@@ -1016,18 +1030,21 @@ class AveVideo44Card extends HTMLElement {
 
   async _answer() {
     this._ensureAudioContext();
+    this._pendingAction = true;
     this._localAudioInitiated = true;
     this._setCallState("talking");
-    if (this._hass) {
-      try {
+    try {
+      if (this._hass) {
         await this._hass.connection.sendMessagePromise({
           type: "ave_video44/call_control",
           device_id: this._config.device_id,
           action: "answer"
         });
-      } catch (err) {
-        this._showError("Errore risposta chiamata: " + (err && err.message ? err.message : String(err)));
       }
+    } catch (err) {
+      this._showError("Errore risposta chiamata: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      this._pendingAction = false;
     }
     await this._subscribeAudioRx();
     const shadow = this.shadowRoot;
@@ -1068,6 +1085,7 @@ class AveVideo44Card extends HTMLElement {
 
     if (this._callState === "monitoring" && !this._mediaStream) {
       this._localAudioInitiated = true;
+      this._subscribeAudioRx();
       try {
         await this._startAudioTx();
         this._isMuted = false;
@@ -1148,7 +1166,7 @@ class AveVideo44Card extends HTMLElement {
       await this._hangup();
       return;
     }
-    if (this._callState === "loading") {
+    if (this._pendingAction || this._callState === "loading") {
       return;
     }
     const shadow = this.shadowRoot;
@@ -1156,6 +1174,7 @@ class AveVideo44Card extends HTMLElement {
     const target = selectEl ? selectEl.value : "";
     if (!target || !this._hass) return;
 
+    this._pendingAction = true;
     this._localAudioInitiated = true;
     this._setCallState("talking");
     try {
@@ -1172,15 +1191,14 @@ class AveVideo44Card extends HTMLElement {
           room_code: target
         });
       }
+      this._pendingAction = false;
       await this._subscribeAudioRx();
       const cameraStreamImg = shadow ? shadow.getElementById("cameraStreamImg") : null;
-      if (cameraStreamImg && cameraStreamImg.src) {
-        const base = cameraStreamImg.src.split("&t=")[0];
-        if (base) {
-          cameraStreamImg.src = `${base}&t=${Date.now()}`;
-        }
+      if (cameraStreamImg && !cameraStreamImg.naturalWidth) {
+        this._startFramePolling(true);
       }
     } catch (err) {
+      this._pendingAction = false;
       this._cleanupCall();
       this._showError("Chiamata non riuscita: " + (err && err.message ? err.message : String(err)));
       this._setCallState("error");
@@ -1331,7 +1349,7 @@ class AveVideo44Card extends HTMLElement {
     this._ensureAudioContext();
     this._audioSubscribing = true;
     try {
-      this._audioSubUnsubscribe = await this._hass.connection.subscribeMessage(
+      const unsub = await this._hass.connection.subscribeMessage(
         (msg) => {
           if (msg && this._audioCtx && this._inCall) {
             let pcmData = null;
@@ -1350,6 +1368,13 @@ class AveVideo44Card extends HTMLElement {
           device_id: this._config.device_id
         }
       );
+      if ((typeof document !== "undefined" && document.hidden) || !this._localAudioInitiated) {
+        try {
+          unsub();
+        } catch (_) {}
+        return;
+      }
+      this._audioSubUnsubscribe = unsub;
     } catch (_) {
     } finally {
       this._audioSubscribing = false;
@@ -1443,6 +1468,7 @@ class AveVideo44Card extends HTMLElement {
     this._nextScheduledPlayTime = 0.0;
     this._isMuted = false;
     this._inCall = false;
+    this._pendingAction = false;
     this._localAudioInitiated = false;
     this._callState = "idle";
   }
