@@ -16,6 +16,45 @@ dell'integrazione: aggiorna da **HACS → AVE Video V44 → Aggiorna**.
 
 ## [Non rilasciato]
 
+### 🇬🇧 English
+**Unlock works again on 2-wire terminals (VI2F-PIT7WF, firmware 1.4.7).** Verified at the gate on 2026-11-28 by capturing the official app's traffic and replaying its sequence.
+- **Call offer is plain RTP (`core/sip_session.py`)**: the terminal answered `488 Not Acceptable Here` to every SRTP (`RTP/SAVP`) offer, so no call was set up and the unlock did nothing. The integration now offers `RTP/AVP`, which the terminal accepts, as it does for the app. The local ffmpeg video descriptor follows the answer (plain RTP when it carries no keys).
+- **SIP over TLS on port 8061**, like the app, instead of unencrypted TCP 5060. AVE's server offers only the `AES256-GCM-SHA384` cipher, which is enabled explicitly; its certificate is still verified. This also closes the plaintext-SIP finding from the review.
+- **Unlock only while the call is connected**: the cloud accepts the unlock command at any time, but the gate only acts on it during a call. If the call does not connect, the unlock now fails with `call_not_connected` instead of sending a command that does nothing.
+- **Real `senderId`**: the account's user id from the login is stored and sent, instead of the hardcoded `34964` used when the device record had none.
+- **Automatic re-login**: the AVE account allows one signed-in client, so the phone app and HA log each other out. When the session has expired (`-4008 System need to login`), the integration signs in again with the stored password and retries once; the refused request never reached the gate. Note that this logs the phone app out.
+Safety fixes from an external code review. Nothing new to configure for most users.
+- **Unlock can no longer fire late (`coordinator.py`)**: an unlock from idle is abandoned if the command cannot be sent within 12 seconds of the request (wake, SIP setup and REST call all count). Before, a slow or failing wake could still open the gate about a minute after the tap.
+- **One command per tap (`coordinator.py`)**: the backup endpoint (`device-monitoring/unlock`) is used only when the first one gives a clear refusal. A timeout or error no longer triggers a second command, because the first may already have opened the gate. A reply with `success: false` is now a failure even when its code is 200.
+- **Failures are reported**: the `ave_video44.unlock` service and the card's websocket unlock now return an error instead of silent success. `lock_id` accepts only `1` or `2`.
+- **ffmpeg argument injection closed (`coordinator.py`)**: a `serverUrl` from cloud MQTT is accepted only if its `/stream…` path uses plain URL characters, and every RTSP URL is checked again before it reaches ffmpeg. Device IPs must be valid addresses. MQTT events for devices that are not on your account are ignored.
+- **No more edits to Home Assistant's storage files (`__init__.py`)**: the integration no longer rewrites `.storage/lovelace_dashboards` or `.storage/lovelace.ave_video44`. Create the dashboard yourself from Settings → Dashboards; the sidebar option still hides it.
+- **Options menu fixed (`config_flow.py`)**: the audio switch on the first options page no longer crashes on current Home Assistant (it tried to assign `ConfigEntry.options`).
+- **Card safety (`frontend/ave-video44-card.js`)**: auto-detection picks only this integration's locks (never another brand's `lock.cancello…`), asks for confirmation before opening (`confirm_unlock: false` to turn off), and ignores repeat taps while a request is in flight.
+- **Driveway lock disabled by default (`lock.py`)** for new installs; existing entities keep their state.
+- **Blueprint**: removed the "Apri Cancello" notification button, which had no handler.
+- **Privacy**: diagnostics now redact user IDs, SIP usernames, names, IP and MAC addresses and the phonebook; failed logins no longer log the account email.
+
+### 🇮🇹 Italiano
+**L'apertura funziona di nuovo sui posti interni a due fili (VI2F-PIT7WF, firmware 1.4.7).** Verificato al cancello il 28/11/2026 registrando il traffico dell'app ufficiale e ripetendone la sequenza.
+- **Offerta di chiamata in RTP semplice (`core/sip_session.py`)**: il posto interno rispondeva `488 Not Acceptable Here` a ogni offerta SRTP (`RTP/SAVP`), quindi la chiamata non partiva e l'apertura non aveva effetto. Ora l'integrazione offre `RTP/AVP`, accettato come per l'app. Il descrittore video locale per ffmpeg segue la risposta.
+- **SIP su TLS porta 8061**, come l'app, invece di TCP 5060 in chiaro. Il server AVE offre solo il cifrario `AES256-GCM-SHA384`, abilitato esplicitamente; il certificato viene comunque verificato. Chiude anche il problema del SIP in chiaro segnalato dalla revisione.
+- **Apertura solo a chiamata connessa**: il cloud accetta il comando in qualsiasi momento, ma il cancello lo esegue solo durante una chiamata. Se la chiamata non si connette, l'apertura fallisce con `call_not_connected`.
+- **`senderId` corretto**: viene usato l'ID utente dell'account ottenuto dal login, invece del valore fisso `34964`.
+- **Nuovo accesso automatico**: l'account AVE consente un solo dispositivo connesso, quindi app e HA si disconnettono a vicenda. A sessione scaduta (`-4008`) l'integrazione rientra con la password salvata e riprova una volta. Attenzione: questo disconnette l'app sul telefono.
+
+Correzioni di sicurezza da una revisione esterna del codice. Per la maggior parte degli utenti non c'è nulla da configurare.
+- **L'apertura non può più partire in ritardo (`coordinator.py`)**: un'apertura da inattivo viene annullata se il comando non parte entro 12 secondi dalla richiesta (risveglio, SIP e chiamata REST inclusi). Prima un risveglio lento o fallito poteva aprire il cancello anche un minuto dopo il tocco.
+- **Un solo comando per tocco (`coordinator.py`)**: l'endpoint di riserva (`device-monitoring/unlock`) si usa solo se il primo rifiuta chiaramente. Un timeout o un errore non fanno più partire un secondo comando, perché il primo potrebbe aver già aperto. Una risposta con `success: false` è ora un errore anche con codice 200.
+- **Gli errori vengono segnalati**: il servizio `ave_video44.unlock` e l'apertura via websocket della card restituiscono un errore invece di un falso successo. `lock_id` accetta solo `1` o `2`.
+- **Chiusa l'iniezione di argomenti in ffmpeg (`coordinator.py`)**: un `serverUrl` ricevuto via MQTT è accettato solo se il percorso `/stream…` usa caratteri URL semplici, e ogni URL RTSP viene ricontrollato prima di arrivare a ffmpeg. Gli IP dei dispositivi devono essere indirizzi validi. Gli eventi MQTT di dispositivi non tuoi vengono ignorati.
+- **Nessuna modifica ai file di archiviazione di Home Assistant (`__init__.py`)**: l'integrazione non riscrive più `.storage/lovelace_dashboards` né `.storage/lovelace.ave_video44`. Crea la plancia da Impostazioni → Plance; l'opzione della barra laterale la nasconde ancora.
+- **Menu opzioni corretto (`config_flow.py`)**: l'interruttore audio nella prima pagina delle opzioni non va più in errore sulle versioni attuali di Home Assistant.
+- **Card più sicura (`frontend/ave-video44-card.js`)**: il rilevamento automatico sceglie solo serrature di questa integrazione, chiede conferma prima di aprire (`confirm_unlock: false` per disattivarla) e ignora i tocchi ripetuti durante una richiesta.
+- **Cancello carraio disattivato di default (`lock.py`)** nelle nuove installazioni; le entità esistenti restano come sono.
+- **Blueprint**: rimosso il pulsante di notifica "Apri Cancello", che non aveva alcun gestore.
+- **Privacy**: la diagnostica oscura ID utente, utenti SIP, nomi, indirizzi IP e MAC e la rubrica; i login falliti non registrano più l'email dell'account.
+
 ## v1.3.12 — 2026-11-11
 
 ### 🇬🇧 English

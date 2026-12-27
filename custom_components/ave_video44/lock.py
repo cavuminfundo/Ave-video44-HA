@@ -58,6 +58,9 @@ class AveVideo44Lock(AveVideo44BaseEntity, LockEntity):
         else:
             self._attr_translation_key = "driveway"
             self._attr_icon = "mdi:gate"
+            # Most installs only wire the pedestrian lock; keep the second one
+            # disabled until the user explicitly enables it.
+            self._attr_entity_registry_enabled_default = False
         self._attr_is_locked = True
         self._relock_task: Optional[asyncio.Task] = None
 

@@ -24,6 +24,26 @@ TO_REDACT: Set[str] = {
     "session_id",
     "sip_password",
     "token",
+    "userId",
+    "user_id",
+    "createUser",
+    "username",
+    "sip_username",
+    "sipUsername",
+    "deviceIntercomInfo",
+    "ip",
+    "mac",
+    "macAddress",
+    "deviceMac",
+    "serialNumber",
+    "sn",
+    "name",
+    "deviceName",
+    "homeName",
+    "home_name",
+    "nickName",
+    "phone",
+    "mobile",
 }
 
 
@@ -60,11 +80,11 @@ async def async_get_config_entry_diagnostics(
     if coordinator:
         diag_data["coordinator"] = {
             "call_state": coordinator.call_state,
-            "active_caller_id": coordinator.active_caller_id,
-            "active_caller_name": coordinator.active_caller_name,
+            "active_caller_id": "**REDACTED**" if coordinator.active_caller_id else None,
+            "active_caller_name": "**REDACTED**" if coordinator.active_caller_name else None,
             "devices_count": len(coordinator.devices),
             "devices": async_redact_data(coordinator.devices),
-            "intercom_book": coordinator.intercom_book,
+            "intercom_book_size": len(coordinator.intercom_book or {}),
             "last_call_time": coordinator.last_call_time,
         }
 

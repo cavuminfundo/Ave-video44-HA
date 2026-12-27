@@ -448,6 +448,7 @@ def mock_coordinator(mock_hass, mock_entry):
     from custom_components.ave_video44.coordinator import AveVideo44Coordinator
     coord = AveVideo44Coordinator(mock_hass, mock_entry)
     coord.api = MagicMock()
+    coord.api.command_unlock = AsyncMock(return_value={"success": True, "code": 200})
     coord.api.unlock = AsyncMock(return_value=True)
     coord.api.control_monitoring = AsyncMock(return_value=123)
     coord.api.async_close = AsyncMock()

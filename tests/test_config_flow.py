@@ -292,6 +292,7 @@ from custom_components.ave_video44.const import (
     CONF_PREFERRED_VIDEO_STREAM,
     CONF_UNLOCK_PULSE_DURATION,
     CONF_ENABLE_SIDEBAR_PANEL,
+    CONF_ENABLE_AUDIO,
     DOMAIN,
 )
 from custom_components.ave_video44.config_flow import (
@@ -580,3 +581,30 @@ async def test_options_flow_auto_discover(monkeypatch=None):
     assert "0101=Piano Terra" in book
 
 
+
+
+@pytest.mark.asyncio
+async def test_options_init_audio_toggle_does_not_mutate_entry():
+    """ConfigEntry.options is read-only in HA: the init-step audio toggle must be carried
+    into the saved options instead of being assigned to the entry."""
+    from homeassistant.config_entries import ConfigEntry
+
+    class ReadOnlyEntry(ConfigEntry):
+        @property
+        def options(self):
+            return dict(self._opts)
+
+        @options.setter
+        def options(self, value):
+            if hasattr(self, "_opts"):
+                raise AttributeError("options cannot be changed directly")
+            self._opts = value
+
+    entry = ReadOnlyEntry(entry_id="e", data={}, options={CONF_ENABLE_AUDIO: True})
+    flow = AveVideo44OptionsFlow(entry)
+    res = await flow.async_step_init({"action": "settings", CONF_ENABLE_AUDIO: False})
+    assert res["type"] == "form" and res["step_id"] == "settings"
+    saved = await flow.async_step_settings({CONF_ENABLE_SIDEBAR_PANEL: False})
+    assert saved["type"] == "create_entry"
+    assert saved["data"][CONF_ENABLE_AUDIO] is False
+    assert entry.options[CONF_ENABLE_AUDIO] is True

@@ -391,14 +391,12 @@ async def test_coordinator_async_unlock_cold_wake_and_active_session():
     outcome1 = await coord.async_unlock("677771932745207808", lock_id="2")
     assert outcome1["success"] is True
     assert outcome1["command_unlock_ok"] is True
-    assert outcome1["unlock_ok"] is True
+    assert outcome1["unlock_ok"] is False
     assert coord.async_wake_camera.called
-    coord.api.command_unlock.assert_called_with(
+    coord.api.command_unlock.assert_called_once_with(
         device_id="677771932745207808", lock_id="2", monitoring_device_number="1", home_id=26299
     )
-    coord.api.unlock.assert_called_with(
-        device_id="677771932745207808", lock_id="2", monitoring_device_number="1", home_id=26299
-    )
+    coord.api.unlock.assert_not_called()
     assert coord.async_hangup_call.called
 
     # Reset mocks
@@ -417,7 +415,7 @@ async def test_coordinator_async_unlock_cold_wake_and_active_session():
     assert outcome2["success"] is True
     assert not coord.async_wake_camera.called
     assert coord.api.command_unlock.called
-    assert coord.api.unlock.called
+    assert not coord.api.unlock.called
     assert not coord.async_hangup_call.called
 
 

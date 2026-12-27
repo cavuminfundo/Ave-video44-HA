@@ -67,7 +67,7 @@ Home Assistant custom integration for AVE Video V44 video intercom systems (VI2F
 - Eventi di Chiamata: tracciamento in tempo reale tramite binary_sensor e piattaforma event con device_class doorbell.
 - Rubrica Interni ed Auto-Discovery: rilevamento automatico a 1 clic degli interni e avvio chiamata SIP HOUSETOHOUSE.
 - Card Lovelace Bubble Card: interfaccia moderna a pillola con pulsanti ad icone a bolla, titolo personalizzabile e layout responsive desktop/mobile.
-- Dashboard Laterale Opzionale: plancia dedicata "Videocitofono" attivabile o disattivabile nella barra laterale dalle impostazioni dell'integrazione.
+- Dashboard Laterale Opzionale: l'integrazione non crea piu la plancia "Videocitofono" scrivendo nei file di Home Assistant. Creala da **Impostazioni → Plance** (URL `ave-video44`) e aggiungi la card; disattivando l'opzione la plancia viene nascosta dalla barra laterale.
 - Blueprint Notifiche: notifica push ad alta priorita sullo smartphone con fermo immagine del visitatore e pulsanti rapidi ("Rispondi", "Rifiuta", "Apri Cancello").
 
 ### Entita Supportate
@@ -142,7 +142,10 @@ call_state_sensor: sensor.posto_esterno_stato_chiamata
 doorbell_binary_sensor: binary_sensor.posto_esterno_chiamata_in_corso
 lock_pedestrian: lock.posto_esterno_cancelletto_pedonale
 lock_driveway: lock.posto_esterno_cancello_carraio
+confirm_unlock: true   # chiede conferma prima di aprire (predefinito)
 ```
+
+Sicurezza apertura: la card sceglie in automatico solo serrature di questa integrazione e chiede conferma prima di aprire. La serratura "Cancello Carraio" e disattivata di default: abilitala dal registro entita se il tuo impianto la usa.
 
 Caratteristiche della Card:
 - Design moderno stile Bubble Card con contenitore a pillola (`border-radius: 28px`) e pulsanti ad icone circolari a bolla.
@@ -176,7 +179,7 @@ Il template di automazione e incluso in `custom_components/ave_video44/blueprint
 - Doorbell Call Lifecycle: real-time updates via binary_sensor and event platforms with doorbell device class.
 - Inter-Apartment Intercom Directory & 1-Click Auto-Discovery: instant scan of indoor stations and doorstations, triggering HOUSETOHOUSE SIP calls.
 - Bubble Card Lovelace UI: modern pill container styling, circular icon bubbles, customizable title, and responsive desktop/mobile layout.
-- Optional Sidebar Dashboard: dedicated "Videocitofono" panel dashboard toggleable via Integration Options.
+- Optional Sidebar Dashboard: the integration no longer creates the "Videocitofono" dashboard by writing Home Assistant's storage files. Create it from **Settings → Dashboards** (URL `ave-video44`) and add the card; turning the option off hides it from the sidebar.
 - Companion Notification Blueprint: high-priority push notifications with visitor snapshot, interactive action buttons ("Rispondi", "Rifiuta", "Apri Cancello"), and instant deep-link answering.
 
 ### Supported Entities
@@ -251,7 +254,10 @@ call_state_sensor: sensor.posto_esterno_stato_chiamata
 doorbell_binary_sensor: binary_sensor.posto_esterno_chiamata_in_corso
 lock_pedestrian: lock.posto_esterno_cancelletto_pedonale
 lock_driveway: lock.posto_esterno_cancello_carraio
+confirm_unlock: true   # ask before opening (default)
 ```
+
+Unlock safety: the card only auto-selects locks from this integration and asks for confirmation before opening. The "Cancello Carraio" (driveway) lock is disabled by default; enable it in the entity registry if your system uses it.
 
 Card Highlights:
 - Modern Bubble Card design with pill container (border-radius: 28px) and circular icon bubbles.

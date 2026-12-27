@@ -154,7 +154,8 @@ def test_blueprint_deep_link_and_clean_labels():
     # Clean action labels without emoji
     assert "Rispondi" in content
     assert "Rifiuta" in content
-    assert "Apri Cancello" in content or "Apri Cancelletto" in content
+    # No handler exists for a notification "open gate" action; it must not be offered.
+    assert "OPEN_GATE" not in content
     assert not _contains_emoji(content), "Blueprint YAML must not contain decorative emojis"
 
 
