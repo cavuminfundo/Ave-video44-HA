@@ -8,15 +8,15 @@ PYPROJECT_TOML = REPO_ROOT / "pyproject.toml"
 
 
 def test_semver_sync_1_3_13():
-    """Verify version 1.3.13 synchronization across backend files."""
+    """Verify version 1.3.14 synchronization across backend files."""
     init_content = INIT_PY.read_text(encoding="utf-8")
     manifest_content = MANIFEST_JSON.read_text(encoding="utf-8")
     pyproject_content = PYPROJECT_TOML.read_text(encoding="utf-8")
 
-    assert '_CARD_VERSION = "1.3.13"' in init_content
+    assert '_CARD_VERSION = "1.3.14"' in init_content
     assert 'resource_url = f"{_CARD_URL}?v={_CARD_VERSION}"' in init_content
-    assert '"version": "1.3.13"' in manifest_content
-    assert 'version = "1.3.13"' in pyproject_content
+    assert '"version": "1.3.14"' in manifest_content
+    assert 'version = "1.3.14"' in pyproject_content
 
 
 test_semver_sync_1_3_12 = test_semver_sync_1_3_13

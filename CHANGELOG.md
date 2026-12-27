@@ -16,6 +16,18 @@ dell'integrazione: aggiorna da **HACS → AVE Video V44 → Aggiorna**.
 
 ## [Non rilasciato]
 
+## v1.3.14 — 2026-12-27
+
+### 🇬🇧 English
+- **SIP probe socket FD hygiene & test network isolation (`core/sip_session.py`, `tests/`)**:
+  - **Guaranteed probe socket cleanup (`core/sip_session.py`)**: wrapped the local-IP discovery UDP probe socket in `CloudSipMediaSession.async_start()` inside a `with socket.socket(...) as s:` context manager so the file descriptor is always closed even if `connect()` raises `OSError`.
+  - **Hermetic unit test network isolation (`tests/conftest.py`, `tests/test_cloud_sip_audio.py`, `tests/test_cloud_sip_video.py`, `tests/test_sip_session.py`)**: added an autouse fail-closed socket guard blocking non-loopback `AF_INET`/`AF_INET6` `sendto`/`sendmsg`/`connect`/`connect_ex` calls during pytest runs, and migrated hardcoded public SDP/media test IPs to `127.0.0.1` and RFC 5737 (`198.51.100.20`) so unit tests never emit real external UDP traffic.
+
+### 🇮🇹 Italiano
+- **Chiusura sicura del socket di probe SIP e isolamento di rete della suite di test (`core/sip_session.py`, `tests/`)**:
+  - **Chiusura garantita del file descriptor (`core/sip_session.py`)**: il socket UDP usato per rilevare l'IP locale in `CloudSipMediaSession.async_start()` usa ora `with socket.socket(...) as s:`, assicurando la chiusura del descrittore anche in caso di `OSError` su `connect()`.
+  - **Isolamento ermetico dei test unitari (`tests/conftest.py`, `tests/test_cloud_sip_audio.py`, `tests/test_cloud_sip_video.py`, `tests/test_sip_session.py`)**: aggiunta una guardia autouse fail-closed che blocca `sendto`/`sendmsg`/`connect`/`connect_ex` verso destinazioni non-loopback (`AF_INET`/`AF_INET6`) durante i test, e migrati gli IP pubblici hardcoded nei fixture SIP/media verso `127.0.0.1` e RFC 5737 (`198.51.100.20`) evitando qualsiasi traffico UDP esterno reale.
+
 ## v1.3.13 — 2026-12-27
 
 ### 🇬🇧 English
